@@ -29,6 +29,11 @@ const commands = [
     .toJSON(),
 
   new SlashCommandBuilder()
+    .setName('unverify')
+    .setDescription('Unlink your Roblox account from your Discord account')
+    .toJSON(),
+
+  new SlashCommandBuilder()
     .setName('update')
     .setDescription('Sync a verified member’s Discord rank roles to their Roblox rank')
     .addUserOption(option =>
