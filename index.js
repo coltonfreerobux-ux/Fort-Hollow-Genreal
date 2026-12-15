@@ -1,14 +1,17 @@
 // Discord bot:
-//   /verify  - gives a "Verify with Roblox" button. Roblox login links the account.
-//   /promo   - form: promote a Roblox user one rank up
-//   /demote  - form: demote a Roblox user one rank down
-//   /update  - sync a verified member's Discord roles to their Roblox group rank
-// Every promotion and demotion is logged to LOG_CHANNEL_ID.
+//   /verify    - gives a "Verify with Roblox" button. Roblox login links the account.
+//   /unverify  - unlinks your own account
+//   /update    - sync a verified member's Discord roles to their Roblox group rank
+//   /promo, /demote - form: promote or demote a Roblox user one rank (HQ and Leadership only)
+//   /sticky, /unsticky - keep a role on a member so /update never removes it (admins only)
+//   Moderation - kick, ban, unban, timeout, untimeout, warn, warnings, purge, slowmode,
+//                lock, unlock, raidmode (Moderators and Admins)
+//   Anti-raid  - join-spike detection, raid mode, and anti-spam timeouts
+// Mod, admin, and sticky roles are never removed by /update.
+// Every action is logged to LOG_CHANNEL_ID.
 // Runs on Render as a Web Service. It also serves the Roblox sign-in callback at the root URL.
 
 const http = require('http');
-const fs = require('fs');
-const path = require('path');
 const {
   Client,
   GatewayIntentBits,
@@ -20,16 +23,39 @@ const {
   ButtonStyle,
   EmbedBuilder,
 } = require('discord.js');
-const { promoteUser, demoteUser, getUserByName, getRankById, getGroupRoles } = require('./roblox');
+const { promoteUser, demoteUser, getRankById, getGroupRoles } = require('./roblox');
 const { createVerifyLink, takeState, exchangeCodeForRobloxUser } = require('./oauth');
+const {
+  init: initDb,
+  getLink,
+  setLink,
+  deleteLink,
+  getStickyRoles,
+  addSticky,
+  removeSticky,
+  addWarning,
+  getWarnings,
+} = require('./db');
+const { commands } = require('./commands');
 
 const TOKEN = process.env.TOKEN;
 if (!TOKEN) throw new Error('TOKEN environment variable is missing');
 
 const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1582212984724263104';
 
-// Discord <-> Roblox links are stored in Neon (see db.js).
-const { init: initDb, getLink, setLink, deleteLink } = require('./db');
+// Staff roles. Moderators and Admins can use mod commands. Admins can also use /sticky and /unsticky.
+const MOD_ROLE_ID = process.env.MOD_ROLE_ID || '1582503247459917956';
+const ADMIN_ROLE_ID = process.env.ADMIN_ROLE_ID || '1582503335989215414';
+const PROTECTED_ROLE_IDS = new Set([MOD_ROLE_ID, ADMIN_ROLE_ID]);
+
+// Anti-raid and anti-spam settings
+const JOIN_WINDOW_MS = 10_000; // look back 10 seconds
+const JOIN_LIMIT = 8; // this many joins inside the window turns raid mode on
+const RAID_MODE_MS = 15 * 60_000; // automatic raid mode lasts 15 minutes
+const MIN_ACCOUNT_AGE_MS = 7 * 24 * 60 * 60_000; // during raid mode, accounts younger than this get kicked
+const SPAM_WINDOW_MS = 5_000;
+const SPAM_LIMIT = 6; // this many messages inside the window counts as spam
+const SPAM_TIMEOUT_MS = 10 * 60_000;
 
 // Discord role names used for the rank brackets. Matched after removing the emoji prefix.
 const PERSONAL_ROLE = 'Military Personal'; // rank 10
@@ -38,6 +64,11 @@ const DIVISION_LEAD_ROLE = 'Division Lead'; // rank 21
 const HQ_ROLE = 'Military Headquarters'; // rank 25
 const LEADERSHIP_ROLE = 'Leadership'; // rank 30
 const BRACKET_ROLE_NAMES = [PERSONAL_ROLE, HIGHRANKS_ROLE, DIVISION_LEAD_ROLE, HQ_ROLE, LEADERSHIP_ROLE];
+
+const COLOR_GOOD = 0x2ecc71;
+const COLOR_BAD = 0xe74c3c;
+const COLOR_MOD = 0x3498db;
+const COLOR_WARN = 0xf1c40f;
 
 // Roles a Roblox rank earns, on top of the exact-rank role.
 //   10 to 17   -> Military Personal
@@ -61,11 +92,25 @@ function cleanRoleName(name) {
   return name.replace(/^[^A-Za-z0-9]+/, '').trim().toLowerCase();
 }
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers, // needed for join events and member lookups
+    GatewayIntentBits.GuildMessages, // needed for anti-spam (message content is not read)
+  ],
+});
 
 client.once('ready', c => {
   console.log(`Logged in as ${c.user.tag}`);
 });
+
+function isStaff(member) {
+  return member.roles.cache.has(MOD_ROLE_ID) || member.roles.cache.has(ADMIN_ROLE_ID);
+}
+
+function isAdmin(member) {
+  return member.roles.cache.has(ADMIN_ROLE_ID);
+}
 
 function buildRankModal(customId, title) {
   const modal = new ModalBuilder().setCustomId(customId).setTitle(title);
@@ -81,16 +126,19 @@ function buildRankModal(customId, title) {
   return modal;
 }
 
-async function logAction(action, targetName, oldRole, newRole, by) {
+// Posts an embed to the log channel. fields is an array of [name, value] pairs.
+async function logEmbed(title, color, fields) {
   try {
     const channel = await client.channels.fetch(LOG_CHANNEL_ID);
     const embed = new EmbedBuilder()
-      .setTitle(action === 'promote' ? 'Promotion' : 'Demotion')
-      .setColor(action === 'promote' ? 0x2ecc71 : 0xe74c3c)
+      .setTitle(title)
+      .setColor(color)
       .addFields(
-        { name: 'Roblox user', value: targetName, inline: true },
-        { name: 'Change', value: `${oldRole} -> ${newRole}`, inline: true },
-        { name: 'By', value: by, inline: true }
+        fields.map(([name, value]) => ({
+          name,
+          value: String(value || '-').slice(0, 1024),
+          inline: true,
+        }))
       )
       .setTimestamp();
     await channel.send({ embeds: [embed] });
@@ -99,11 +147,23 @@ async function logAction(action, targetName, oldRole, newRole, by) {
   }
 }
 
+async function logAction(action, targetName, oldRole, newRole, by) {
+  await logEmbed(
+    action === 'promote' ? 'Promotion' : 'Demotion',
+    action === 'promote' ? COLOR_GOOD : COLOR_BAD,
+    [
+      ['Roblox user', targetName],
+      ['Change', `${oldRole} -> ${newRole}`],
+      ['By', by],
+    ]
+  );
+}
+
 // Makes the member's rank-related Discord roles match their Roblox rank.
 //   - Military Personal at rank 10+
-//   - a bracket role (Division Lead, Headquarters, Leadership) for higher ranks
+//   - a bracket role (Highranks, Division Lead, Headquarters, Leadership) for higher ranks
 //   - the Discord role whose name matches their exact Roblox role
-// Roles that don't belong to this system are left alone.
+// Roles that don't belong to this system are left alone. Mod, admin, and sticky roles are never removed.
 async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleNames) {
   await guild.roles.fetch();
 
@@ -128,13 +188,21 @@ async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleName
     else missing.push(name);
   }
 
-  const toRemove = [...managedIds].filter(id => !desiredIds.has(id) && member.roles.cache.has(id));
+  const stickyIds = new Set(await getStickyRoles(member.id));
+  const isProtected = id => PROTECTED_ROLE_IDS.has(id) || stickyIds.has(id);
+
+  const toRemove = [...managedIds].filter(
+    id => !desiredIds.has(id) && member.roles.cache.has(id) && !isProtected(id)
+  );
+  const kept = [...managedIds].filter(
+    id => !desiredIds.has(id) && member.roles.cache.has(id) && isProtected(id)
+  ).length;
   const toAdd = [...desiredIds].filter(id => !member.roles.cache.has(id));
 
   if (toRemove.length) await member.roles.remove(toRemove);
   if (toAdd.length) await member.roles.add(toAdd);
 
-  return { added: toAdd.length, removed: toRemove.length, missing };
+  return { added: toAdd.length, removed: toRemove.length, kept, missing };
 }
 
 async function handleVerify(interaction) {
@@ -185,17 +253,320 @@ async function handleUpdate(interaction) {
 
   let reply =
     `Synced **${member.user.username}** with **${link.robloxName}** (${info.roleName}, rank ${info.rank}).\n` +
-    `Added ${result.added}, removed ${result.removed} role(s).`;
+    `Added ${result.added}, removed ${result.removed} role(s). Kept ${result.kept} protected or sticky role(s).`;
   if (result.missing.length) {
     reply += `\nNo Discord role found for: ${result.missing.join(', ')}`;
   }
   return interaction.editReply(reply);
 }
 
+// ---- Sticky roles (admins only) ----
+
+async function handleSticky(interaction, on) {
+  const target = interaction.options.getMember('user');
+  const role = interaction.options.getRole('role');
+  if (!target) return interaction.reply({ content: "That user isn't in this server.", flags: 64 });
+
+  if (!on) {
+    const removed = await removeSticky(target.id, role.id);
+    if (!removed) {
+      return interaction.reply({ content: `**${role.name}** wasn't sticky on ${target.user.tag}.`, flags: 64 });
+    }
+    await logEmbed('Sticky role removed', COLOR_WARN, [
+      ['Member', target.user.tag],
+      ['Role', role.name],
+      ['By', interaction.user.tag],
+    ]);
+    return interaction.reply({
+      content: `**${role.name}** is no longer sticky on ${target.user.tag}. /update can manage it again.`,
+      flags: 64,
+    });
+  }
+
+  await addSticky(target.id, role.id);
+  if (!target.roles.cache.has(role.id)) {
+    await target.roles.add(role.id, `Sticky role set by ${interaction.user.tag}`);
+  }
+  await logEmbed('Sticky role set', COLOR_MOD, [
+    ['Member', target.user.tag],
+    ['Role', role.name],
+    ['By', interaction.user.tag],
+  ]);
+  return interaction.reply({
+    content: `**${role.name}** is now sticky on ${target.user.tag}. /update won't remove it.`,
+    flags: 64,
+  });
+}
+
+// ---- Moderation commands (Moderators and Admins) ----
+
+const MOD_COMMANDS = new Set([
+  'kick', 'ban', 'unban', 'timeout', 'untimeout', 'warn', 'warnings',
+  'purge', 'slowmode', 'lock', 'unlock', 'raidmode',
+]);
+
+// Returns an error message if the command can't target this member, otherwise null.
+function guardTarget(interaction, member) {
+  if (member.id === interaction.user.id) return "You can't use this command on yourself.";
+  if (member.id === client.user.id) return "Nice try.";
+  if (isStaff(member)) return "You can't use this command on a Moderator or Admin.";
+  return null;
+}
+
+async function handleModCommand(interaction) {
+  const name = interaction.commandName;
+  const by = interaction.user.tag;
+  const reason = interaction.options.getString('reason') || 'No reason given';
+  await interaction.deferReply({ flags: 64 });
+
+  try {
+    switch (name) {
+      case 'kick': {
+        const member = interaction.options.getMember('user');
+        if (!member) return interaction.editReply("That user isn't in this server.");
+        const err = guardTarget(interaction, member);
+        if (err) return interaction.editReply(err);
+        if (!member.kickable) return interaction.editReply("I can't kick that member. Check my role is higher than theirs.");
+        await member.kick(`${reason} (by ${by})`);
+        await logEmbed('Kick', COLOR_BAD, [['Member', member.user.tag], ['Reason', reason], ['By', by]]);
+        return interaction.editReply(`Kicked ${member.user.tag}.`);
+      }
+
+      case 'ban': {
+        const user = interaction.options.getUser('user');
+        const days = interaction.options.getInteger('delete_days') || 0;
+        const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+        if (member) {
+          const err = guardTarget(interaction, member);
+          if (err) return interaction.editReply(err);
+          if (!member.bannable) return interaction.editReply("I can't ban that member. Check my role is higher than theirs.");
+        }
+        await interaction.guild.members.ban(user.id, {
+          reason: `${reason} (by ${by})`,
+          deleteMessageSeconds: days * 86400,
+        });
+        await logEmbed('Ban', COLOR_BAD, [
+          ['User', user.tag],
+          ['Reason', reason],
+          ['Messages deleted', `${days} day(s)`],
+          ['By', by],
+        ]);
+        return interaction.editReply(`Banned ${user.tag}.`);
+      }
+
+      case 'unban': {
+        const userId = interaction.options.getString('user_id').trim();
+        if (!/^\d{17,20}$/.test(userId)) return interaction.editReply('Give a valid Discord user ID (numbers only).');
+        await interaction.guild.bans.remove(userId, `${reason} (by ${by})`);
+        await logEmbed('Unban', COLOR_GOOD, [['User ID', userId], ['Reason', reason], ['By', by]]);
+        return interaction.editReply(`Unbanned user ID ${userId}.`);
+      }
+
+      case 'timeout': {
+        const member = interaction.options.getMember('user');
+        if (!member) return interaction.editReply("That user isn't in this server.");
+        const err = guardTarget(interaction, member);
+        if (err) return interaction.editReply(err);
+        if (!member.moderatable) return interaction.editReply("I can't timeout that member. Check my role is higher than theirs.");
+        const minutes = interaction.options.getInteger('minutes');
+        await member.timeout(minutes * 60_000, `${reason} (by ${by})`);
+        await logEmbed('Timeout', COLOR_WARN, [
+          ['Member', member.user.tag],
+          ['Length', `${minutes} minute(s)`],
+          ['Reason', reason],
+          ['By', by],
+        ]);
+        return interaction.editReply(`Timed out ${member.user.tag} for ${minutes} minute(s).`);
+      }
+
+      case 'untimeout': {
+        const member = interaction.options.getMember('user');
+        if (!member) return interaction.editReply("That user isn't in this server.");
+        if (!member.moderatable) return interaction.editReply("I can't change that member's timeout.");
+        await member.timeout(null, `Timeout removed by ${by}`);
+        await logEmbed('Timeout removed', COLOR_GOOD, [['Member', member.user.tag], ['By', by]]);
+        return interaction.editReply(`Removed the timeout from ${member.user.tag}.`);
+      }
+
+      case 'warn': {
+        const user = interaction.options.getUser('user');
+        const member = interaction.options.getMember('user');
+        if (member) {
+          const err = guardTarget(interaction, member);
+          if (err) return interaction.editReply(err);
+        }
+        const warnReason = interaction.options.getString('reason');
+        await addWarning(user.id, interaction.user.id, warnReason);
+        const { total } = await getWarnings(user.id, 1);
+        try {
+          await user.send(`You received a warning in the server: ${warnReason}`);
+        } catch (dmErr) {
+          console.error('Could not DM the warned user:', dmErr.message);
+        }
+        await logEmbed('Warning', COLOR_WARN, [
+          ['Member', user.tag],
+          ['Reason', warnReason],
+          ['Total warnings', total],
+          ['By', by],
+        ]);
+        return interaction.editReply(`Warned ${user.tag}. They now have ${total} warning(s).`);
+      }
+
+      case 'warnings': {
+        const user = interaction.options.getUser('user');
+        const { items, total } = await getWarnings(user.id, 10);
+        if (!total) return interaction.editReply(`${user.tag} has no warnings.`);
+        const lines = items.map(w => {
+          const when = Math.floor(new Date(w.created_at).getTime() / 1000);
+          return `<t:${when}:d> by <@${w.moderator_id}>: ${w.reason}`;
+        });
+        return interaction.editReply(
+          `**${user.tag}** has ${total} warning(s). Last ${items.length}:\n${lines.join('\n')}`
+        );
+      }
+
+      case 'purge': {
+        const amount = interaction.options.getInteger('amount');
+        const deleted = await interaction.channel.bulkDelete(amount, true);
+        await logEmbed('Purge', COLOR_MOD, [
+          ['Channel', `<#${interaction.channelId}>`],
+          ['Deleted', deleted.size],
+          ['By', by],
+        ]);
+        return interaction.editReply(
+          `Deleted ${deleted.size} message(s). Discord skips messages older than 14 days.`
+        );
+      }
+
+      case 'slowmode': {
+        const seconds = interaction.options.getInteger('seconds');
+        await interaction.channel.setRateLimitPerUser(seconds, `Set by ${by}`);
+        await logEmbed('Slowmode', COLOR_MOD, [
+          ['Channel', `<#${interaction.channelId}>`],
+          ['Seconds', seconds],
+          ['By', by],
+        ]);
+        return interaction.editReply(seconds ? `Slowmode set to ${seconds} second(s).` : 'Slowmode is off.');
+      }
+
+      case 'lock': {
+        await interaction.channel.permissionOverwrites.edit(
+          interaction.guild.roles.everyone,
+          { SendMessages: false },
+          { reason: `Locked by ${by}` }
+        );
+        await logEmbed('Channel locked', COLOR_WARN, [['Channel', `<#${interaction.channelId}>`], ['By', by]]);
+        return interaction.editReply('Channel locked.');
+      }
+
+      case 'unlock': {
+        await interaction.channel.permissionOverwrites.edit(
+          interaction.guild.roles.everyone,
+          { SendMessages: null },
+          { reason: `Unlocked by ${by}` }
+        );
+        await logEmbed('Channel unlocked', COLOR_GOOD, [['Channel', `<#${interaction.channelId}>`], ['By', by]]);
+        return interaction.editReply('Channel unlocked.');
+      }
+
+      case 'raidmode': {
+        const enabled = interaction.options.getBoolean('enabled');
+        raidModeUntil = enabled ? Infinity : 0;
+        await logEmbed('Raid mode ' + (enabled ? 'ON' : 'OFF'), enabled ? COLOR_BAD : COLOR_GOOD, [
+          ['Set by', by],
+          ['Effect', enabled ? 'New accounts under 7 days old are kicked until turned off' : 'Normal joins allowed'],
+        ]);
+        return interaction.editReply(
+          enabled ? 'Raid mode is on. Turn it off with /raidmode enabled:false.' : 'Raid mode is off.'
+        );
+      }
+    }
+  } catch (err) {
+    console.error(`/${name} failed:`, err);
+    return interaction.editReply(`Failed: ${err.message}`);
+  }
+}
+
+// ---- Anti-raid and anti-spam ----
+
+// 0 = off, Infinity = turned on by a mod, otherwise the time an automatic raid mode ends.
+let raidModeUntil = 0;
+function isRaidModeOn() {
+  return Date.now() < raidModeUntil;
+}
+
+const recentJoins = [];
+
+client.on('guildMemberAdd', async member => {
+  const now = Date.now();
+  recentJoins.push(now);
+  while (recentJoins.length && now - recentJoins[0] > JOIN_WINDOW_MS) recentJoins.shift();
+
+  if (!isRaidModeOn() && recentJoins.length >= JOIN_LIMIT) {
+    raidModeUntil = now + RAID_MODE_MS;
+    await logEmbed('Raid detected', COLOR_BAD, [
+      ['Joins', `${recentJoins.length} in ${JOIN_WINDOW_MS / 1000}s`],
+      ['Action', 'Raid mode on for 15 minutes. New accounts under 7 days old are kicked.'],
+    ]);
+  }
+
+  const accountAge = now - member.user.createdTimestamp;
+  if (isRaidModeOn() && accountAge < MIN_ACCOUNT_AGE_MS) {
+    try {
+      await member.kick('Anti-raid: account too new during raid mode');
+      await logEmbed('Anti-raid kick', COLOR_BAD, [
+        ['Member', member.user.tag],
+        ['Account age', `${Math.floor(accountAge / 3_600_000)} hour(s)`],
+      ]);
+    } catch (err) {
+      console.error('Anti-raid kick failed:', err.message);
+    }
+  }
+});
+
+const recentMessages = new Map(); // user ID -> timestamps of recent messages
+
+setInterval(() => {
+  const cutoff = Date.now() - SPAM_WINDOW_MS;
+  for (const [userId, times] of recentMessages) {
+    if (!times.some(t => t > cutoff)) recentMessages.delete(userId);
+  }
+}, 60_000).unref();
+
+client.on('messageCreate', async message => {
+  if (!message.guild || message.author.bot || !message.member) return;
+  if (isStaff(message.member)) return;
+
+  const now = Date.now();
+  const times = (recentMessages.get(message.author.id) || []).filter(t => now - t < SPAM_WINDOW_MS);
+  times.push(now);
+
+  if (times.length < SPAM_LIMIT) {
+    recentMessages.set(message.author.id, times);
+    return;
+  }
+
+  recentMessages.delete(message.author.id);
+  try {
+    await message.member.timeout(SPAM_TIMEOUT_MS, 'Anti-spam: too many messages');
+    await logEmbed('Anti-spam timeout', COLOR_WARN, [
+      ['Member', message.author.tag],
+      ['Length', '10 minutes'],
+      ['Channel', `<#${message.channelId}>`],
+    ]);
+  } catch (err) {
+    console.error('Anti-spam timeout failed:', err.message);
+  }
+});
+
+// ---- Interactions ----
+
 client.on('interactionCreate', async interaction => {
   // ---- Slash commands ----
   if (interaction.isChatInputCommand()) {
-    if (interaction.commandName === 'promo' || interaction.commandName === 'demote') {
+    const name = interaction.commandName;
+
+    if (name === 'promo' || name === 'demote') {
       // Only Military Headquarters and Leadership can promote or demote.
       const allowed = interaction.member.roles.cache.some(r =>
         ['military headquarters', 'leadership'].includes(cleanRoleName(r.name))
@@ -207,7 +578,7 @@ client.on('interactionCreate', async interaction => {
         });
       }
 
-      const isPromo = interaction.commandName === 'promo';
+      const isPromo = name === 'promo';
       return interaction.showModal(
         buildRankModal(
           isPromo ? 'promo_modal' : 'demote_modal',
@@ -216,7 +587,7 @@ client.on('interactionCreate', async interaction => {
       );
     }
 
-    if (interaction.commandName === 'verify') {
+    if (name === 'verify') {
       await interaction.deferReply({ flags: 64 });
       try {
         return await handleVerify(interaction);
@@ -226,7 +597,7 @@ client.on('interactionCreate', async interaction => {
       }
     }
 
-    if (interaction.commandName === 'unverify') {
+    if (name === 'unverify') {
       const discordId = interaction.user.id;
       const existing = await getLink(discordId);
       if (!existing) {
@@ -237,7 +608,7 @@ client.on('interactionCreate', async interaction => {
       return interaction.reply({ content: `Unlinked **${oldName}**. Run /verify to link an account again.`, flags: 64 });
     }
 
-    if (interaction.commandName === 'update') {
+    if (name === 'update') {
       await interaction.deferReply({ flags: 64 });
       try {
         return await handleUpdate(interaction);
@@ -245,6 +616,25 @@ client.on('interactionCreate', async interaction => {
         console.error('Update failed:', err);
         return interaction.editReply(`Update failed: ${err.message}`);
       }
+    }
+
+    if (name === 'sticky' || name === 'unsticky') {
+      if (!isAdmin(interaction.member)) {
+        return interaction.reply({ content: 'Only Admins can use this command.', flags: 64 });
+      }
+      try {
+        return await handleSticky(interaction, name === 'sticky');
+      } catch (err) {
+        console.error(`/${name} failed:`, err);
+        return interaction.reply({ content: `Failed: ${err.message}`, flags: 64 });
+      }
+    }
+
+    if (MOD_COMMANDS.has(name)) {
+      if (!isStaff(interaction.member)) {
+        return interaction.reply({ content: 'Only Moderators and Admins can use this command.', flags: 64 });
+      }
+      return handleModCommand(interaction);
     }
   }
 
