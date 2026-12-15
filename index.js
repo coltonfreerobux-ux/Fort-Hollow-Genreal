@@ -23,7 +23,7 @@ const {
   promoteUser,
   demoteUser,
   getUserByName,
-  getUserProfile,
+  getProfilePage,
   getRankById,
 } = require('./roblox');
 
@@ -171,8 +171,8 @@ async function handleVerify(interaction) {
   }
 
   // Step 2: check the About section for the code
-  const profile = await getUserProfile(user.id);
-  if (!(profile.description || '').includes(waiting.code)) {
+  const profileHtml = await getProfilePage(user.id);
+  if (!profileHtml.includes(waiting.code)) {
     return interaction.editReply(
       `The code \`${waiting.code}\` isn't in **${user.name}**'s About section yet. Add it, save, and try again.`
     );
