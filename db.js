@@ -1,4 +1,4 @@
-// Stores Discord <-> Roblox links in a Postgres database (Neon).
+// Stores Discord <-> Roblox links, sticky roles, and warnings in a Postgres database (Neon).
 // Reads the connection string from DATABASE_URL, or NEON if that's the name you used in Render.
 
 const { Pool } = require('pg');
@@ -21,7 +21,25 @@ async function init() {
       roblox_name TEXT NOT NULL
     )
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS sticky_roles (
+      discord_id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      PRIMARY KEY (discord_id, role_id)
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS warnings (
+      id SERIAL PRIMARY KEY,
+      discord_id TEXT NOT NULL,
+      moderator_id TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
 }
+
+// ---- Roblox links ----
 
 async function getLink(discordId) {
   const result = await pool.query(
@@ -46,4 +64,57 @@ async function deleteLink(discordId) {
   await pool.query('DELETE FROM links WHERE discord_id = $1', [discordId]);
 }
 
-module.exports = { init, getLink, setLink, deleteLink };
+// ---- Sticky roles ----
+
+async function getStickyRoles(discordId) {
+  const result = await pool.query('SELECT role_id FROM sticky_roles WHERE discord_id = $1', [discordId]);
+  return result.rows.map(r => r.role_id);
+}
+
+async function addSticky(discordId, roleId) {
+  await pool.query(
+    'INSERT INTO sticky_roles (discord_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+    [discordId, roleId]
+  );
+}
+
+// Returns true if a sticky entry was removed.
+async function removeSticky(discordId, roleId) {
+  const result = await pool.query(
+    'DELETE FROM sticky_roles WHERE discord_id = $1 AND role_id = $2',
+    [discordId, roleId]
+  );
+  return result.rowCount > 0;
+}
+
+// ---- Warnings ----
+
+async function addWarning(discordId, moderatorId, reason) {
+  await pool.query(
+    'INSERT INTO warnings (discord_id, moderator_id, reason) VALUES ($1, $2, $3)',
+    [discordId, moderatorId, reason]
+  );
+}
+
+// Newest first, up to `limit` rows, plus the total count.
+async function getWarnings(discordId, limit = 10) {
+  const rows = await pool.query(
+    `SELECT moderator_id, reason, created_at FROM warnings
+     WHERE discord_id = $1 ORDER BY created_at DESC LIMIT $2`,
+    [discordId, limit]
+  );
+  const count = await pool.query('SELECT COUNT(*)::int AS n FROM warnings WHERE discord_id = $1', [discordId]);
+  return { items: rows.rows, total: count.rows[0].n };
+}
+
+module.exports = {
+  init,
+  getLink,
+  setLink,
+  deleteLink,
+  getStickyRoles,
+  addSticky,
+  removeSticky,
+  addWarning,
+  getWarnings,
+};
