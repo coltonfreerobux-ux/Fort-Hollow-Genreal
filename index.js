@@ -195,12 +195,25 @@ async function handleUpdate(interaction) {
 client.on('interactionCreate', async interaction => {
   // ---- Slash commands ----
   if (interaction.isChatInputCommand()) {
-    if (interaction.commandName === 'promo') {
-      return interaction.showModal(buildRankModal('promo_modal', 'Promote Roblox User'));
-    }
+    if (interaction.commandName === 'promo' || interaction.commandName === 'demote') {
+      // Only Military Headquarters and Leadership can promote or demote.
+      const allowed = interaction.member.roles.cache.some(r =>
+        ['military headquarters', 'leadership'].includes(cleanRoleName(r.name))
+      );
+      if (!allowed) {
+        return interaction.reply({
+          content: 'Only Military Headquarters and Leadership can promote or demote.',
+          flags: 64,
+        });
+      }
 
-    if (interaction.commandName === 'demote') {
-      return interaction.showModal(buildRankModal('demote_modal', 'Demote Roblox User'));
+      const isPromo = interaction.commandName === 'promo';
+      return interaction.showModal(
+        buildRankModal(
+          isPromo ? 'promo_modal' : 'demote_modal',
+          isPromo ? 'Promote Roblox User' : 'Demote Roblox User'
+        )
+      );
     }
 
     if (interaction.commandName === 'verify') {
