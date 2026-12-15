@@ -7,7 +7,8 @@ const crypto = require('crypto');
 const CLIENT_ID = process.env.ROBLOX_CLIENT_ID;
 const CLIENT_SECRET = process.env.ROBLOX_CLIENT_SECRET;
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
-const REDIRECT_URI = `${PUBLIC_URL}/callback`;
+// Redirect to the site root (no path), because Roblox's docs only show plain domain redirects.
+const REDIRECT_URI = PUBLIC_URL;
 
 // state -> { discordId, expires }. Ties each login to the Discord user who asked for it.
 const states = new Map();
