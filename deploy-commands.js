@@ -1,5 +1,5 @@
-// Registers the /promo slash command with Discord.
-// Run once (or again after changes): npm run deploy
+// Registers /promo, /demote, and /update with Discord.
+// Run once after changing commands: npm run deploy
 // Needs TOKEN and CLIENT_ID. Add GUILD_ID to register instantly in one server.
 
 const { REST, Routes, SlashCommandBuilder } = require('discord.js');
@@ -17,6 +17,28 @@ const commands = [
     .setName('promo')
     .setDescription('Promote a Roblox user one rank in the group')
     .toJSON(),
+
+  new SlashCommandBuilder()
+    .setName('demote')
+    .setDescription('Demote a Roblox user one rank in the group')
+    .toJSON(),
+
+  new SlashCommandBuilder()
+    .setName('update')
+    .setDescription('Sync a member’s Discord rank roles to their Roblox group rank')
+    .addStringOption(option =>
+      option
+        .setName('roblox')
+        .setDescription('Roblox username to check')
+        .setRequired(true)
+    )
+    .addUserOption(option =>
+      option
+        .setName('member')
+        .setDescription('Discord member to update (defaults to you)')
+        .setRequired(false)
+    )
+    .toJSON(),
 ];
 
 const rest = new REST().setToken(TOKEN);
@@ -27,7 +49,11 @@ const rest = new REST().setToken(TOKEN);
     : Routes.applicationCommands(CLIENT_ID);
 
   await rest.put(route, { body: commands });
-  console.log(GUILD_ID ? 'Registered /promo to the guild.' : 'Registered /promo globally (can take up to an hour).');
+  console.log(
+    GUILD_ID
+      ? 'Registered /promo, /demote, /update to the guild.'
+      : 'Registered /promo, /demote, /update globally (can take up to an hour).'
+  );
 })().catch(err => {
   console.error(err);
   process.exit(1);
