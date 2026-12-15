@@ -226,8 +226,20 @@ async function handleUpdate(interaction) {
     );
   }
 
-  const guild = interaction.guild;
-  const member = await guild.members.fetch(targetUser.id);
+  const r = await syncMemberById(interaction.guild, targetUser.id);
+  let reply =
+    `Synced **${r.username}** with **${r.robloxName}** (${r.roleName}, rank ${r.rank}).\n` +
+    `Added ${r.added}, removed ${r.removed} role(s).`;
+  if (r.missing.length) {
+    reply += `\nNo Discord role found for: ${r.missing.join(', ')}`;
+  }
+  return interaction.editReply(reply);
+}
+
+// Syncs one verified member's Discord roles to their Roblox rank. Used by /update and the web panel.
+async function syncMemberById(guild, discordId) {
+  const link = links[discordId];
+  const member = await guild.members.fetch(discordId);
   const info = await getRankById(link.robloxId);
   const groupRoles = await getGroupRoles();
   const groupRoleNames = groupRoles.map(r => r.name);
@@ -239,14 +251,13 @@ async function handleUpdate(interaction) {
     info.rank > 0 ? info.roleName : null,
     groupRoleNames
   );
-
-  let reply =
-    `Synced **${member.user.username}** with **${link.robloxName}** (${info.roleName}, rank ${info.rank}).\n` +
-    `Added ${result.added}, removed ${result.removed} role(s).`;
-  if (result.missing.length) {
-    reply += `\nNo Discord role found for: ${result.missing.join(', ')}`;
-  }
-  return interaction.editReply(reply);
+  return {
+    username: member.user.username,
+    robloxName: link.robloxName,
+    roleName: info.roleName,
+    rank: info.rank,
+    ...result,
+  };
 }
 
 client.on('interactionCreate', async interaction => {
@@ -451,6 +462,16 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { guild: guild.name, categories: result });
     }
 
+    // POST /api/guilds/:guildId/sync/:discordId: sync one verified member's roles
+    const syncMatch = url.pathname.match(/^\/api\/guilds\/(\d+)\/sync\/(\d+)$/);
+    if (req.method === 'POST' && syncMatch) {
+      const guild = client.guilds.cache.get(syncMatch[1]);
+      if (!guild) return sendJson(res, 404, { error: 'The bot is not in that server' });
+      if (!links[syncMatch[2]]) return sendJson(res, 404, { error: 'That member has not linked with /verify' });
+      const r = await syncMemberById(guild, syncMatch[2]);
+      return sendJson(res, 200, { username: r.username, robloxName: r.robloxName, roleName: r.roleName, rank: r.rank, added: r.added, removed: r.removed, missing: r.missing });
+    }
+
     // GET /api/channels/:channelId/messages?limit=50
     const readMatch = url.pathname.match(/^\/api\/channels\/(\d+)\/messages$/);
     if (readMatch && req.method === 'GET') {
@@ -464,6 +485,7 @@ async function handleApi(req, res, url) {
         content: m.content,
         timestamp: m.createdAt.toISOString(),
         author: {
+          id: m.author.id,
           name: m.author.username,
           bot: m.author.bot,
           avatar: m.author.displayAvatarURL({ size: 64 }),

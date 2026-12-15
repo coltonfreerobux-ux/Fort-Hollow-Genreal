@@ -44,6 +44,7 @@
   .msg img { width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0; }
   .meta { display: flex; gap: 8px; align-items: baseline; }
   .meta b { color: #fff; }
+  .meta b.sync { cursor: pointer; text-decoration: underline dotted; }
   .bot { background: var(--accent); color: #fff; font-size: 10px; padding: 1px 4px; border-radius: 3px; font-weight: 700; }
   .time { color: var(--muted); font-size: 12px; }
   .content { white-space: pre-wrap; word-break: break-word; }
@@ -105,6 +106,7 @@ const PANEL_CODE = '5671233130';
 const $ = id => document.getElementById(id);
 let code = sessionStorage.getItem('panelCode') || PANEL_CODE;
 let currentChannel = null;
+let currentGuild = null;
 
 // Only https links go into the page. Images and GIFs show inline, videos get a player, other files get a link.
 function safeUrl(u) {
@@ -182,6 +184,7 @@ async function loadGuild() {
   const gid = $('guildInput').value.trim();
   if (!/^\d+$/.test(gid)) { alert('Enter a numeric guild ID'); return; }
   localStorage.setItem('panelGuild', gid);
+  currentGuild = gid;
   $('channels').innerHTML = '<div class="status">Loading…</div>';
   try {
     const data = await api(`/api/guilds/${gid}/channels`);
@@ -224,7 +227,7 @@ async function loadMessages() {
         <div class="msg">
           <img src="${esc(m.author.avatar)}" alt="">
           <div>
-            <div class="meta"><b>${esc(m.author.name)}</b>${m.author.bot ? '<span class="bot">BOT</span>' : ''}
+            <div class="meta"><b class="sync" data-id="${esc(m.author.id)}" title="Click to sync this member's roles">${esc(m.author.name)}</b>${m.author.bot ? '<span class="bot">BOT</span>' : ''}
               <span class="time">${new Date(m.timestamp).toLocaleString()}</span></div>
             ${m.content ? `<div class="content">${esc(m.content)}</div>` : ''}
             ${renderMedia(m)}
@@ -238,6 +241,19 @@ async function loadMessages() {
 }
 
 $('refresh').addEventListener('click', loadMessages);
+
+// Click a member's name to run /update on them. Anyone with the panel code can do this.
+$('messages').addEventListener('click', async e => {
+  const el = e.target.closest('.sync');
+  if (!el || !currentGuild) return;
+  if (!confirm(`Sync ${el.textContent}'s Discord roles with their Roblox rank?`)) return;
+  try {
+    const r = await api(`/api/guilds/${currentGuild}/sync/${el.dataset.id}`, { method: 'POST' });
+    alert(`Synced ${r.username} with ${r.robloxName} (${r.roleName}, rank ${r.rank}).\nAdded ${r.added}, removed ${r.removed} role(s).` + (r.missing.length ? `\nNo Discord role found for: ${r.missing.join(', ')}` : ''));
+  } catch (err) {
+    alert('Sync failed: ' + err.message);
+  }
+});
 
 $('composer').addEventListener('submit', async e => {
   e.preventDefault();
