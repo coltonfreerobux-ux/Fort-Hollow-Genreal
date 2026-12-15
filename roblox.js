@@ -112,4 +112,27 @@ async function getRankByName(username) {
   };
 }
 
-module.exports = { promoteUser, demoteUser, getRankByName };
+// Public profile (includes the About/description text) for a Roblox user ID.
+async function getUserProfile(userId) {
+  const res = await fetch(`https://users.roblox.com/v1/users/${userId}`);
+  if (!res.ok) throw new Error(`profile lookup failed (HTTP ${res.status})`);
+  return res.json();
+}
+
+// Group rank for a Roblox user ID. Rank 0 means not in the group.
+async function getRankById(userId) {
+  const role = await getUserGroupRole(userId);
+  return {
+    rank: role ? role.rank : 0,
+    roleName: role ? role.name : 'Not in group',
+  };
+}
+
+module.exports = {
+  promoteUser,
+  demoteUser,
+  getRankByName,
+  getUserByName,
+  getUserProfile,
+  getRankById,
+};
