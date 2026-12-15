@@ -92,10 +92,13 @@
 
 <script>
 // Base URL of the bot's Render web service, no trailing slash.
-const API_BASE = 'https://YOUR-BOT.onrender.com';
+const API_BASE = 'https://fort-hollow-genreal.onrender.com';
+
+// Panel passcode, sent with every API call. Must match PANEL_CODE on the server.
+const PANEL_CODE = '5671233130';
 
 const $ = id => document.getElementById(id);
-let code = sessionStorage.getItem('panelCode') || '';
+let code = sessionStorage.getItem('panelCode') || PANEL_CODE;
 let currentChannel = null;
 
 function esc(s) {
@@ -134,9 +137,8 @@ $('gateForm').addEventListener('submit', async e => {
   }
 });
 
-if (code) {
-  api('/api/check').then(showApp).catch(() => { sessionStorage.removeItem('panelCode'); code = ''; });
-}
+// Log in with the built-in code. If the server rejects it, the gate stays up.
+api('/api/check').then(showApp).catch(() => { sessionStorage.removeItem('panelCode'); code = ''; });
 
 // ---- Channels ----
 async function loadGuild() {
