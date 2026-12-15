@@ -1,9 +1,8 @@
-// Roblox group helper: looks up a user, finds their current group role,
-// and moves them to the next role up in the group.
+// Roblox group helper: finds a user, reads their group rank, and moves them one rank up or down.
 
 const GROUP_ID = 586354054;
 
-// Your account's .ROBLOSECURITY cookie. Set as an environment variable, never in code.
+// Your bot account's .ROBLOSECURITY cookie. Set as an environment variable, never in code.
 const ROBLOX_COOKIE = process.env.ROBLOX_COOKIE;
 
 let csrfToken = '';
@@ -22,13 +21,14 @@ async function getUserByName(username) {
   return { id: user.id, name: user.name };
 }
 
+// Returns { id, name, rank } for the group, or null if the user isn't in the group.
 async function getUserGroupRole(userId) {
   const res = await fetch(`https://groups.roblox.com/v2/users/${userId}/groups/roles`);
   if (!res.ok) throw new Error(`group lookup failed (HTTP ${res.status})`);
 
   const data = await res.json();
   const entry = (data.data || []).find(g => g.group && g.group.id === GROUP_ID);
-  return entry ? entry.role : null; // { id, name, rank }
+  return entry ? entry.role : null;
 }
 
 async function getGroupRoles() {
@@ -39,11 +39,14 @@ async function getGroupRoles() {
   return data.roles || [];
 }
 
-// The role with the smallest rank above the current one.
-// Rank 0 is the guest role, so it is skipped.
-function findNextRole(roles, currentRank) {
+// Next role up or down by rank number. Rank 0 is the guest role and is skipped.
+function findAdjacentRole(roles, currentRank, direction) {
   const ordered = roles.filter(r => r.rank > 0).sort((a, b) => a.rank - b.rank);
-  return ordered.find(r => r.rank > currentRank) || null;
+  if (direction === 'up') {
+    return ordered.find(r => r.rank > currentRank) || null;
+  }
+  const below = ordered.filter(r => r.rank < currentRank);
+  return below.length ? below[below.length - 1] : null;
 }
 
 async function setUserRole(userId, roleId) {
@@ -73,18 +76,40 @@ async function setUserRole(userId, roleId) {
   }
 }
 
-async function promoteUser(username) {
+async function changeRank(username, direction) {
   const user = await getUserByName(username);
 
   const current = await getUserGroupRole(user.id);
   if (!current) throw new Error(`${user.name} is not in the group`);
 
   const roles = await getGroupRoles();
-  const next = findNextRole(roles, current.rank);
-  if (!next) throw new Error(`${user.name} is already at the highest rank (${current.name})`);
+  const next = findAdjacentRole(roles, current.rank, direction);
+  if (!next) {
+    const edge = direction === 'up' ? 'highest' : 'lowest';
+    throw new Error(`${user.name} is already at the ${edge} rank (${current.name})`);
+  }
 
   await setUserRole(user.id, next.id);
   return { name: user.name, oldRole: current.name, newRole: next.name };
 }
 
-module.exports = { promoteUser };
+function promoteUser(username) {
+  return changeRank(username, 'up');
+}
+
+function demoteUser(username) {
+  return changeRank(username, 'down');
+}
+
+// Current group rank for a username. Rank 0 means not in the group.
+async function getRankByName(username) {
+  const user = await getUserByName(username);
+  const role = await getUserGroupRole(user.id);
+  return {
+    name: user.name,
+    rank: role ? role.rank : 0,
+    roleName: role ? role.name : 'Not in group',
+  };
+}
+
+module.exports = { promoteUser, demoteUser, getRankByName };
