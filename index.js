@@ -33,7 +33,13 @@ const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1582212984724263104';
 // Saved Discord <-> Roblox links.
 // If DATABASE_URL is set (Neon Postgres), links are stored there and survive redeploys.
 // Otherwise they go in a JSON file. Set DATA_FILE to a persistent disk path if you use the file.
-const DATABASE_URL = process.env.DATABASE_URL || '';
+// Accepts DATABASE_URL or NEON. Either can hold the bare connection string or a pasted snippet
+// like psql 'postgresql://...'. The code pulls out the postgres:// link.
+function extractDatabaseUrl(raw) {
+  const match = String(raw || '').match(/postgres(?:ql)?:\/\/[^\s'"`]+/);
+  return match ? match[0] : '';
+}
+const DATABASE_URL = extractDatabaseUrl(process.env.DATABASE_URL || process.env.NEON);
 const LINKS_FILE = process.env.DATA_FILE || path.join(__dirname, 'links.json');
 
 const pool = DATABASE_URL
