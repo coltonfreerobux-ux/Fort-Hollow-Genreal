@@ -220,11 +220,6 @@ async function handleUpdate(interaction) {
   const targetUser = interaction.options.getUser('member') || interaction.user;
   const link = links[targetUser.id];
 
-  // Anyone can sync themselves. Syncing someone else needs HQ or Leadership.
-  if (targetUser.id !== interaction.user.id && !isAdmin(interaction.member)) {
-    return interaction.editReply('Only HQ or Leadership can update other members.');
-  }
-
   if (!link) {
     return interaction.editReply(
       `${targetUser.username} isn't verified yet. They need to run /verify first.`
@@ -338,7 +333,7 @@ async function handleCallback(req, res) {
 
     try {
       const user = await client.users.fetch(discordId);
-      await user.send(`You're verified! Linked to **${robloxName}**. Admins can now run /update on you.`);
+      await user.send(`You're verified! Linked to **${robloxName}**. Run /update to sync your Discord roles with your Roblox rank.`);
     } catch (err) {
       console.error('Could not DM the user:', err.message);
     }
