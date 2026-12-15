@@ -47,23 +47,27 @@ function saveLinks(links) {
 let links = loadLinks();
 
 // Discord role names used for the rank brackets. Matched after removing the emoji prefix.
-const PERSONAL_ROLE = 'Military Personal';
-const DIVISION_LEAD_ROLE = 'Division Lead';
-const HQ_ROLE = 'Military Headquarters';
-const LEADERSHIP_ROLE = 'Leadership'; // placeholder: confirm the exact Discord role name
-const BRACKET_ROLE_NAMES = [PERSONAL_ROLE, DIVISION_LEAD_ROLE, HQ_ROLE, LEADERSHIP_ROLE];
+const PERSONAL_ROLE = 'Military Personal'; // rank 10
+const HIGHRANKS_ROLE = 'Military Highranks'; // rank 18
+const DIVISION_LEAD_ROLE = 'Division Lead'; // rank 21
+const HQ_ROLE = 'Military Headquarters'; // rank 25
+const LEADERSHIP_ROLE = 'Leadership'; // rank 30
+const BRACKET_ROLE_NAMES = [PERSONAL_ROLE, HIGHRANKS_ROLE, DIVISION_LEAD_ROLE, HQ_ROLE, LEADERSHIP_ROLE];
 
-// Bracket roles a Roblox rank earns, on top of the exact-rank role.
-//   10+        -> Military Personal
-//   19 to 21   -> Division Lead
-//   22 to 25   -> Military Headquarters
-//   above 25   -> Leadership
+// Roles a Roblox rank earns, on top of the exact-rank role.
+//   10 to 17   -> Military Personal
+//   18 to 20   -> Military Personal + Military Highranks
+//   21 to 24   -> Military Personal + Division Lead
+//   25 to 29   -> Military Personal + Military Headquarters
+//   30 and up  -> Military Personal + Leadership
+// Only one of the four bracket roles is ever assigned (the highest one reached).
 function bracketRoleNamesFor(rank) {
-  const names = [];
-  if (rank >= 10) names.push(PERSONAL_ROLE);
-  if (rank > 25) names.push(LEADERSHIP_ROLE);
-  else if (rank >= 22) names.push(HQ_ROLE);
-  else if (rank >= 19) names.push(DIVISION_LEAD_ROLE);
+  if (rank < 10) return [];
+  const names = [PERSONAL_ROLE];
+  if (rank >= 30) names.push(LEADERSHIP_ROLE);
+  else if (rank >= 25) names.push(HQ_ROLE);
+  else if (rank >= 21) names.push(DIVISION_LEAD_ROLE);
+  else if (rank >= 18) names.push(HIGHRANKS_ROLE);
   return names;
 }
 
