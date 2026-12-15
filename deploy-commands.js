@@ -26,12 +26,6 @@ const commands = [
   new SlashCommandBuilder()
     .setName('verify')
     .setDescription('Link your Discord account to your Roblox account')
-    .addStringOption(option =>
-      option
-        .setName('roblox')
-        .setDescription('Your Roblox username')
-        .setRequired(true)
-    )
     .toJSON(),
 
   new SlashCommandBuilder()
