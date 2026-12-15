@@ -274,7 +274,10 @@ client.login(TOKEN);
 const port = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
-    if (req.url.startsWith('/callback')) {
+    // Roblox sends the login back to the root URL with ?code=...&state=...
+    const isCallback =
+      req.url.startsWith('/callback') || new URL(req.url, 'http://localhost').searchParams.has('state');
+    if (isCallback) {
       return handleCallback(req, res);
     }
     res.writeHead(200, { 'Content-Type': 'text/plain' });
