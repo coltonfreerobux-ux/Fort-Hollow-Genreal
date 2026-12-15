@@ -473,7 +473,17 @@ async function handleApi(req, res, url) {
           bot: m.author.bot,
           avatar: m.author.displayAvatarURL({ size: 64 }),
         },
-        attachments: m.attachments.size,
+        attachments: [...m.attachments.values()].map(a => ({
+          url: a.url,
+          name: a.name,
+          type: a.contentType || '',
+        })),
+        embeds: m.embeds.map(e => ({
+          url: e.url || null,
+          title: e.title || null,
+          description: e.description || null,
+          image: (e.image && e.image.url) || (e.thumbnail && e.thumbnail.url) || null,
+        })),
       }));
       return sendJson(res, 200, { channel: channel.name, messages: list });
     }

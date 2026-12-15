@@ -48,6 +48,11 @@
   .time { color: var(--muted); font-size: 12px; }
   .content { white-space: pre-wrap; word-break: break-word; }
   .att { color: var(--muted); font-size: 13px; font-style: italic; }
+  .media { display: block; max-width: min(400px, 100%); max-height: 320px; border-radius: 6px; margin-top: 6px; }
+  .embed { border-left: 4px solid var(--accent); background: var(--side); padding: 8px 12px; border-radius: 4px; margin-top: 6px; max-width: 480px; }
+  .etitle { font-weight: 700; color: #fff; }
+  .etitle a { color: #fff; }
+  .edesc { white-space: pre-wrap; word-break: break-word; margin-top: 4px; }
   .status { color: var(--muted); text-align: center; margin: auto; }
 
   #composer { padding: 12px 16px 16px; display: flex; gap: 8px; }
@@ -100,6 +105,35 @@ const PANEL_CODE = '5671233130';
 const $ = id => document.getElementById(id);
 let code = sessionStorage.getItem('panelCode') || PANEL_CODE;
 let currentChannel = null;
+
+// Only https links go into the page. Images and GIFs show inline, videos get a player, other files get a link.
+function safeUrl(u) {
+  return typeof u === 'string' && u.startsWith('https://') ? esc(u) : '';
+}
+
+function renderMedia(m) {
+  let html = '';
+  for (const a of m.attachments || []) {
+    const url = safeUrl(a.url);
+    if (!url) continue;
+    if (a.type.startsWith('image/')) {
+      html += `<a href="${url}" target="_blank" rel="noopener"><img class="media" src="${url}" alt="${esc(a.name)}" loading="lazy"></a>`;
+    } else if (a.type.startsWith('video/')) {
+      html += `<video class="media" src="${url}" controls preload="metadata"></video>`;
+    } else {
+      html += `<div class="att"><a href="${url}" target="_blank" rel="noopener">${esc(a.name)}</a></div>`;
+    }
+  }
+  for (const e of m.embeds || []) {
+    if (e.title) html += `<div class="embed"><div class="etitle">${e.url ? `<a href="${safeUrl(e.url)}" target="_blank" rel="noopener">${esc(e.title)}</a>` : esc(e.title)}</div>`;
+    else html += '<div class="embed">';
+    if (e.description) html += `<div class="edesc">${esc(e.description)}</div>`;
+    const img = safeUrl(e.image);
+    if (img) html += `<img class="media" src="${img}" alt="" loading="lazy">`;
+    html += '</div>';
+  }
+  return html;
+}
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -193,7 +227,7 @@ async function loadMessages() {
             <div class="meta"><b>${esc(m.author.name)}</b>${m.author.bot ? '<span class="bot">BOT</span>' : ''}
               <span class="time">${new Date(m.timestamp).toLocaleString()}</span></div>
             ${m.content ? `<div class="content">${esc(m.content)}</div>` : ''}
-            ${m.attachments ? `<div class="att">${m.attachments} attachment(s)</div>` : ''}
+            ${renderMedia(m)}
           </div>
         </div>`).join('')
       : '<div class="status">No messages yet.</div>';
