@@ -30,11 +30,33 @@ if (!TOKEN) throw new Error('TOKEN environment variable is missing');
 
 const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1582212984724263104';
 
-// Saved Discord <-> Roblox links. Set DATA_FILE to a path on a persistent disk,
-// otherwise the file is lost whenever Render redeploys the service.
+// Saved Discord <-> Roblox links.
+// If DATABASE_URL is set (Neon Postgres), links are stored there and survive redeploys.
+// Otherwise they go in a JSON file. Set DATA_FILE to a persistent disk path if you use the file.
+const DATABASE_URL = process.env.DATABASE_URL || '';
 const LINKS_FILE = process.env.DATA_FILE || path.join(__dirname, 'links.json');
 
-function loadLinks() {
+const pool = DATABASE_URL
+  ? new (require('pg').Pool)({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: true } })
+  : null;
+if (pool) pool.on('error', err => console.error('Postgres pool error:', err.message));
+
+// In-memory copy of all links, keyed by Discord ID. Loaded once at startup.
+let links = {};
+
+async function loadLinks() {
+  if (pool) {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS links (
+        discord_id  TEXT PRIMARY KEY,
+        roblox_id   BIGINT NOT NULL,
+        roblox_name TEXT NOT NULL
+      )`);
+    const { rows } = await pool.query('SELECT discord_id, roblox_id, roblox_name FROM links');
+    return Object.fromEntries(
+      rows.map(r => [r.discord_id, { robloxId: Number(r.roblox_id), robloxName: r.roblox_name }])
+    );
+  }
   try {
     return JSON.parse(fs.readFileSync(LINKS_FILE, 'utf8'));
   } catch {
@@ -42,11 +64,18 @@ function loadLinks() {
   }
 }
 
-function saveLinks(links) {
-  fs.writeFileSync(LINKS_FILE, JSON.stringify(links, null, 2));
+async function saveLink(discordId, value) {
+  links[discordId] = value;
+  if (pool) {
+    await pool.query(
+      `INSERT INTO links (discord_id, roblox_id, roblox_name) VALUES ($1, $2, $3)
+       ON CONFLICT (discord_id) DO UPDATE SET roblox_id = EXCLUDED.roblox_id, roblox_name = EXCLUDED.roblox_name`,
+      [discordId, value.robloxId, value.robloxName]
+    );
+  } else {
+    fs.writeFileSync(LINKS_FILE, JSON.stringify(links, null, 2));
+  }
 }
-
-let links = loadLinks();
 
 // Discord role names used for the rank brackets. Matched after removing the emoji prefix.
 const PERSONAL_ROLE = 'Military Personal';
@@ -305,8 +334,7 @@ async function handleCallback(req, res) {
 
   try {
     const { robloxId, robloxName } = await exchangeCodeForRobloxUser(code);
-    links[discordId] = { robloxId, robloxName };
-    saveLinks(links);
+    await saveLink(discordId, { robloxId, robloxName });
 
     try {
       const user = await client.users.fetch(discordId);
@@ -466,7 +494,17 @@ async function handleApi(req, res, url) {
   }
 }
 
-client.login(TOKEN);
+// Load saved links first, then log the bot in.
+loadLinks()
+  .then(loaded => {
+    links = loaded;
+    console.log(`Loaded ${Object.keys(links).length} saved link(s)`);
+    return client.login(TOKEN);
+  })
+  .catch(err => {
+    console.error('Startup failed:', err);
+    process.exit(1);
+  });
 
 // Web server: Render health check, the web panel API, and the Roblox sign-in callback
 const port = process.env.PORT || 3000;
