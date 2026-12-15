@@ -423,6 +423,11 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true });
     }
 
+    // GET /api/config: the default guild from the GUILD_ID env var, so the panel loads it automatically
+    if (req.method === 'GET' && url.pathname === '/api/config') {
+      return sendJson(res, 200, { guildId: process.env.GUILD_ID || null });
+    }
+
     // GET /api/guilds/:guildId/channels
     const guildMatch = url.pathname.match(/^\/api\/guilds\/(\d+)\/channels$/);
     if (req.method === 'GET' && guildMatch) {
