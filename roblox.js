@@ -138,4 +138,5 @@ module.exports = {
   getUserByName,
   getProfilePage,
   getRankById,
+  getGroupRoles,
 };
