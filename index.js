@@ -64,6 +64,12 @@ const MOD_GROUP_PERMISSION_ROLE_ID = '1582502020768731217';
 const MOD_RANK_FOR_MOD_ROLE = 5; // mod group rank above this gets the Mod role
 const MOD_RANK_FOR_ADMIN_ROLE = 10; // mod group rank above this gets the Admin role
 
+// IA group: members with a rank above 5 and below 11 get the IA role and their exact IA group role.
+const IA_GROUP_ID = Number(process.env.IA_GROUP_ID) || 825147054;
+const IA_ROLE_NAME = '🏛️| IA';
+const IA_RANK_MIN_EXCLUSIVE = 5;
+const IA_RANK_MAX_EXCLUSIVE = 11;
+
 // Anti-raid and anti-spam settings
 const JOIN_WINDOW_MS = 10_000; // look back 10 seconds
 const JOIN_LIMIT = 8; // this many joins inside the window turns raid mode on
@@ -271,6 +277,55 @@ async function syncModRoles(guild, member, modRank, modRoleName, modGroupRoleNam
   return { added: toAdd.length, removed: toRemove.length, missing };
 }
 
+// IA group sync.
+//   rank 6 to 10: the IA role and the Discord role matching their exact IA group role.
+//   rank 11 and up: only the Discord role for the highest IA group role under 11 (no IA role).
+//   rank 5 and below: neither role.
+// Role names shared with the main or mod groups are left alone.
+async function syncIaRoles(guild, member, grantIa, roleName, iaGroupRoleNames, otherGroupRoleNames) {
+  await guild.roles.fetch();
+
+  const otherKeys = new Set([...BRACKET_ROLE_NAMES, ...otherGroupRoleNames].map(cleanRoleName));
+  const iaKey = cleanRoleName(IA_ROLE_NAME);
+  const groupKeys = new Set(
+    iaGroupRoleNames.map(cleanRoleName).filter(k => !otherKeys.has(k) && k !== iaKey)
+  );
+
+  const idByKey = new Map();
+  const groupIds = new Set();
+  for (const role of guild.roles.cache.values()) {
+    const key = cleanRoleName(role.name);
+    if (!idByKey.has(key)) idByKey.set(key, role.id);
+    if (groupKeys.has(key)) groupIds.add(role.id);
+  }
+  const iaId = idByKey.get(iaKey);
+
+  const wanted = new Set();
+  const missing = [];
+  if (grantIa) {
+    if (iaId) wanted.add(iaId);
+    else missing.push(IA_ROLE_NAME);
+  }
+  if (roleName) {
+    const id = idByKey.get(cleanRoleName(roleName));
+    if (id) wanted.add(id);
+    else missing.push(roleName);
+  }
+
+  const stickyIds = new Set(await getStickyRoles(member.id));
+  const candidates = new Set([...groupIds, ...(iaId ? [iaId] : [])]);
+
+  const toRemove = [...candidates].filter(
+    id => !wanted.has(id) && member.roles.cache.has(id) && !stickyIds.has(id)
+  );
+  const toAdd = [...wanted].filter(id => !member.roles.cache.has(id));
+
+  if (toRemove.length) await member.roles.remove(toRemove);
+  if (toAdd.length) await member.roles.add(toAdd);
+
+  return { added: toAdd.length, removed: toRemove.length, missing };
+}
+
 async function handleVerify(interaction) {
   const discordId = interaction.user.id;
 
@@ -329,11 +384,32 @@ async function handleUpdate(interaction) {
     groupRoleNames
   );
 
+  // IA group: ranks 6 to 10 get the IA role and their exact IA role. Ranks 11 and up keep
+  // only the highest IA role under 11.
+  const iaInfo = await getRankById(link.robloxId, IA_GROUP_ID);
+  const iaGroupRoles = await getGroupRoles(IA_GROUP_ID);
+  const inIaBand = iaInfo.rank > IA_RANK_MIN_EXCLUSIVE && iaInfo.rank < IA_RANK_MAX_EXCLUSIVE;
+  const capRole = iaGroupRoles
+    .filter(r => r.rank > 0 && r.rank < IA_RANK_MAX_EXCLUSIVE)
+    .sort((a, b) => b.rank - a.rank)[0];
+  let iaRoleName = null;
+  if (inIaBand) iaRoleName = iaInfo.roleName;
+  else if (iaInfo.rank >= IA_RANK_MAX_EXCLUSIVE && capRole) iaRoleName = capRole.name;
+  const iaResult = await syncIaRoles(
+    guild,
+    member,
+    inIaBand,
+    iaRoleName,
+    iaGroupRoles.map(r => r.name),
+    [...groupRoleNames, ...modGroupRoles.map(r => r.name)]
+  );
+
   let reply =
     `Synced **${member.user.username}** with **${link.robloxName}**.\n` +
     `Main group: ${info.roleName} (rank ${info.rank}). Added ${result.added}, removed ${result.removed}, kept ${result.kept} sticky role(s).\n` +
-    `Mod group: ${modInfo.roleName} (rank ${modInfo.rank}). Added ${modResult.added}, removed ${modResult.removed}.`;
-  const missing = [...result.missing, ...modResult.missing];
+    `Mod group: ${modInfo.roleName} (rank ${modInfo.rank}). Added ${modResult.added}, removed ${modResult.removed}.\n` +
+    `IA group: ${iaInfo.roleName} (rank ${iaInfo.rank}). Added ${iaResult.added}, removed ${iaResult.removed}.`;
+  const missing = [...result.missing, ...modResult.missing, ...iaResult.missing];
   if (missing.length) {
     reply += `\nNo Discord role found for: ${missing.join(', ')}`;
   }
