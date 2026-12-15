@@ -112,11 +112,14 @@ async function getRankByName(username) {
   };
 }
 
-// Public profile (includes the About/description text) for a Roblox user ID.
-async function getUserProfile(userId) {
-  const res = await fetch(`https://users.roblox.com/v1/users/${userId}`);
-  if (!res.ok) throw new Error(`profile lookup failed (HTTP ${res.status})`);
-  return res.json();
+// The users API does not return the About text, so read the public profile page instead.
+// Returns the page HTML, which contains the About section.
+async function getProfilePage(userId) {
+  const res = await fetch(`https://www.roblox.com/users/${userId}/profile`, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+  });
+  if (!res.ok) throw new Error(`profile page lookup failed (HTTP ${res.status})`);
+  return res.text();
 }
 
 // Group rank for a Roblox user ID. Rank 0 means not in the group.
@@ -133,6 +136,6 @@ module.exports = {
   demoteUser,
   getRankByName,
   getUserByName,
-  getUserProfile,
+  getProfilePage,
   getRankById,
 };
