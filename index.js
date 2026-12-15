@@ -2,9 +2,9 @@
 //   /verify  - gives a "Verify with Roblox" button. Roblox login links the account.
 //   /promo   - form: promote a Roblox user one rank up
 //   /demote  - form: demote a Roblox user one rank down
-//   /update  - sync a verified member's Discord rank roles to their Roblox group rank
+//   /update  - sync a verified member's Discord roles to their Roblox group rank
 // Every promotion and demotion is logged to LOG_CHANNEL_ID.
-// Runs on Render as a Web Service. It also serves /callback for the Roblox login.
+// Runs on Render as a Web Service. It also serves the Roblox sign-in callback at the root URL.
 
 const http = require('http');
 const fs = require('fs');
@@ -20,7 +20,7 @@ const {
   ButtonStyle,
   EmbedBuilder,
 } = require('discord.js');
-const { promoteUser, demoteUser, getUserByName, getRankById } = require('./roblox');
+const { promoteUser, demoteUser, getUserByName, getRankById, getGroupRoles } = require('./roblox');
 const { createVerifyLink, takeState, exchangeCodeForRobloxUser } = require('./oauth');
 
 const TOKEN = process.env.TOKEN;
@@ -46,26 +46,30 @@ function saveLinks(links) {
 
 let links = loadLinks();
 
-// Discord role for each bracket. Matched on the end of the role name, so the emoji prefix doesn't matter.
-const BRACKET_ROLES = {
-  '10': 'Military Personal',
-  '18': 'Military Highranks',
-  '21': 'Division Lead',
-  '25': 'Military Headquarters',
-};
+// Discord role names used for the rank brackets. Matched after removing the emoji prefix.
+const PERSONAL_ROLE = 'Military Personal';
+const DIVISION_LEAD_ROLE = 'Division Lead';
+const HQ_ROLE = 'Military Headquarters';
+const LEADERSHIP_ROLE = 'Leadership'; // placeholder: confirm the exact Discord role name
+const BRACKET_ROLE_NAMES = [PERSONAL_ROLE, DIVISION_LEAD_ROLE, HQ_ROLE, LEADERSHIP_ROLE];
 
-// Roblox rank -> bracket.
-//   10-18 -> role 10
-//   19-21 -> role 18
-//   22-24 -> role 21
-//   25+   -> role 25
-//   below 10 -> no bracket role
-function bracketFor(rank) {
-  if (rank >= 25) return '25';
-  if (rank >= 22) return '21';
-  if (rank >= 19) return '18';
-  if (rank >= 10) return '10';
-  return null;
+// Bracket roles a Roblox rank earns, on top of the exact-rank role.
+//   10+        -> Military Personal
+//   19 to 21   -> Division Lead
+//   22 to 25   -> Military Headquarters
+//   above 25   -> Leadership
+function bracketRoleNamesFor(rank) {
+  const names = [];
+  if (rank >= 10) names.push(PERSONAL_ROLE);
+  if (rank > 25) names.push(LEADERSHIP_ROLE);
+  else if (rank >= 22) names.push(HQ_ROLE);
+  else if (rank >= 19) names.push(DIVISION_LEAD_ROLE);
+  return names;
+}
+
+// "|🏛️|Military Personal" -> "military personal"
+function cleanRoleName(name) {
+  return name.replace(/^[^A-Za-z0-9]+/, '').trim().toLowerCase();
 }
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
@@ -106,29 +110,42 @@ async function logAction(action, targetName, oldRole, newRole, by) {
   }
 }
 
-// Adds the correct bracket role and removes any other bracket roles.
-// Leaves every other role alone.
-async function syncDiscordRoles(guild, member, rank) {
+// Makes the member's rank-related Discord roles match their Roblox rank.
+//   - Military Personal at rank 10+
+//   - a bracket role (Division Lead, Headquarters, Leadership) for higher ranks
+//   - the Discord role whose name matches their exact Roblox role
+// Roles that don't belong to this system are left alone.
+async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleNames) {
   await guild.roles.fetch();
 
-  const idByBracket = {};
-  for (const [bracket, suffix] of Object.entries(BRACKET_ROLES)) {
-    const role = guild.roles.cache.find(r => r.name.trim().endsWith(suffix));
-    if (!role) throw new Error(`no Discord role ending in "${suffix}" in this server`);
-    idByBracket[bracket] = role.id;
+  const managedKeys = new Set([...BRACKET_ROLE_NAMES, ...groupRoleNames].map(cleanRoleName));
+
+  const idByKey = new Map();
+  const managedIds = new Set();
+  for (const role of guild.roles.cache.values()) {
+    const key = cleanRoleName(role.name);
+    if (!idByKey.has(key)) idByKey.set(key, role.id);
+    if (managedKeys.has(key)) managedIds.add(role.id);
   }
 
-  const desiredBracket = bracketFor(rank);
-  const desiredId = desiredBracket ? idByBracket[desiredBracket] : null;
+  const wantedNames = [...bracketRoleNamesFor(rank)];
+  if (rank > 0 && rankRoleName) wantedNames.push(rankRoleName);
 
-  const bracketIds = Object.values(idByBracket);
-  const toRemove = bracketIds.filter(id => id !== desiredId && member.roles.cache.has(id));
-  const toAdd = desiredId && !member.roles.cache.has(desiredId) ? [desiredId] : [];
+  const desiredIds = new Set();
+  const missing = [];
+  for (const name of new Set(wantedNames.map(cleanRoleName))) {
+    const id = idByKey.get(name);
+    if (id) desiredIds.add(id);
+    else missing.push(name);
+  }
+
+  const toRemove = [...managedIds].filter(id => !desiredIds.has(id) && member.roles.cache.has(id));
+  const toAdd = [...desiredIds].filter(id => !member.roles.cache.has(id));
 
   if (toRemove.length) await member.roles.remove(toRemove);
   if (toAdd.length) await member.roles.add(toAdd);
 
-  return { desiredBracket, added: toAdd.length, removed: toRemove.length };
+  return { added: toAdd.length, removed: toRemove.length, missing };
 }
 
 async function handleVerify(interaction) {
@@ -165,16 +182,24 @@ async function handleUpdate(interaction) {
   const guild = interaction.guild;
   const member = await guild.members.fetch(targetUser.id);
   const info = await getRankById(link.robloxId);
-  const result = await syncDiscordRoles(guild, member, info.rank);
+  const groupRoles = await getGroupRoles();
+  const groupRoleNames = groupRoles.map(r => r.name);
 
-  const bracketText = result.desiredBracket
-    ? `role ${result.desiredBracket}`
-    : 'no rank role (below rank 10)';
-
-  return interaction.editReply(
-    `Synced **${member.user.username}** with **${link.robloxName}** (${info.roleName}, rank ${info.rank}).\n` +
-      `Target: ${bracketText}. Added ${result.added}, removed ${result.removed} rank role(s).`
+  const result = await syncDiscordRoles(
+    guild,
+    member,
+    info.rank,
+    info.rank > 0 ? info.roleName : null,
+    groupRoleNames
   );
+
+  let reply =
+    `Synced **${member.user.username}** with **${link.robloxName}** (${info.roleName}, rank ${info.rank}).\n` +
+    `Added ${result.added}, removed ${result.removed} role(s).`;
+  if (result.missing.length) {
+    reply += `\nNo Discord role found for: ${result.missing.join(', ')}`;
+  }
+  return interaction.editReply(reply);
 }
 
 client.on('interactionCreate', async interaction => {
@@ -239,7 +264,7 @@ function sendPage(res, status, title, message) {
   res.end(`<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>${title}</h2><p>${message}</p></body></html>`);
 }
 
-// Roblox sends the user here after they sign in.
+// Roblox sends the user back here after they sign in.
 async function handleCallback(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const code = url.searchParams.get('code');
@@ -270,7 +295,7 @@ async function handleCallback(req, res) {
 
 client.login(TOKEN);
 
-// Web server: Render health check, plus the Roblox login callback
+// Web server: Render health check, plus the Roblox sign-in callback
 const port = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
