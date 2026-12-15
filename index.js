@@ -9,8 +9,10 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const {
   Client,
+  ChannelType,
   GatewayIntentBits,
   ModalBuilder,
   TextInputBuilder,
@@ -72,7 +74,23 @@ function cleanRoleName(name) {
   return name.replace(/^[^A-Za-z0-9]+/, '').trim().toLowerCase();
 }
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+// Only members with the HQ or Leadership role may promote, demote, or sync other members.
+const ADMIN_ROLE_KEYS = new Set([HQ_ROLE, LEADERSHIP_ROLE].map(cleanRoleName));
+
+function isAdmin(member) {
+  if (!member || !member.roles) return false;
+  return member.roles.cache.some(role => ADMIN_ROLE_KEYS.has(cleanRoleName(role.name)));
+}
+
+// Guilds lists channels. GuildMessages + MessageContent let the web panel read and send messages.
+// MessageContent is a privileged intent: turn it on under the bot's settings in the Discord Developer Portal.
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+  ],
+});
 
 client.once('ready', c => {
   console.log(`Logged in as ${c.user.tag}`);
@@ -173,6 +191,11 @@ async function handleUpdate(interaction) {
   const targetUser = interaction.options.getUser('member') || interaction.user;
   const link = links[targetUser.id];
 
+  // Anyone can sync themselves. Syncing someone else needs HQ or Leadership.
+  if (targetUser.id !== interaction.user.id && !isAdmin(interaction.member)) {
+    return interaction.editReply('Only HQ or Leadership can update other members.');
+  }
+
   if (!link) {
     return interaction.editReply(
       `${targetUser.username} isn't verified yet. They need to run /verify first.`
@@ -205,12 +228,14 @@ async function handleUpdate(interaction) {
 client.on('interactionCreate', async interaction => {
   // ---- Slash commands ----
   if (interaction.isChatInputCommand()) {
-    if (interaction.commandName === 'promo') {
-      return interaction.showModal(buildRankModal('promo_modal', 'Promote Roblox User'));
-    }
-
-    if (interaction.commandName === 'demote') {
-      return interaction.showModal(buildRankModal('demote_modal', 'Demote Roblox User'));
+    if (interaction.commandName === 'promo' || interaction.commandName === 'demote') {
+      if (!isAdmin(interaction.member)) {
+        return interaction.reply({ content: 'Only HQ or Leadership can use this command.', flags: 64 });
+      }
+      const isPromote = interaction.commandName === 'promo';
+      return interaction.showModal(
+        buildRankModal(isPromote ? 'promo_modal' : 'demote_modal', isPromote ? 'Promote Roblox User' : 'Demote Roblox User')
+      );
     }
 
     if (interaction.commandName === 'verify') {
@@ -237,6 +262,10 @@ client.on('interactionCreate', async interaction => {
   // ---- Form submissions ----
   if (interaction.isModalSubmit() && (interaction.customId === 'promo_modal' || interaction.customId === 'demote_modal')) {
     const isPromote = interaction.customId === 'promo_modal';
+    // Check again on submit, in case roles changed while the form was open.
+    if (!isAdmin(interaction.member)) {
+      return interaction.reply({ content: 'Only HQ or Leadership can use this command.', flags: 64 });
+    }
     await interaction.deferReply({ flags: 64 });
 
     const username = interaction.fields.getTextInputValue('username').trim();
@@ -293,12 +322,161 @@ async function handleCallback(req, res) {
   }
 }
 
+// ---- Web panel API ----
+// The GitHub Pages panel calls these routes. Every request must send the panel code
+// in the X-Panel-Code header, checked against PANEL_CODE on the server.
+// The bot token never leaves the server.
+const PANEL_CODE = process.env.PANEL_CODE || '';
+const PANEL_ORIGIN = process.env.PANEL_ORIGIN || '*';
+
+function panelHeaders(extra = {}) {
+  return {
+    'Access-Control-Allow-Origin': PANEL_ORIGIN,
+    'Access-Control-Allow-Headers': 'Content-Type, X-Panel-Code',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    ...extra,
+  };
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, panelHeaders({ 'Content-Type': 'application/json' }));
+  res.end(JSON.stringify(body));
+}
+
+function panelCodeOk(req) {
+  if (!PANEL_CODE) return false;
+  const given = Buffer.from(String(req.headers['x-panel-code'] || ''));
+  const want = Buffer.from(PANEL_CODE);
+  return given.length === want.length && crypto.timingSafeEqual(given, want);
+}
+
+function readJsonBody(req, limit = 10_000) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', chunk => {
+      data += chunk;
+      if (data.length > limit) {
+        reject(new Error('body too large'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      try {
+        resolve(data ? JSON.parse(data) : {});
+      } catch {
+        reject(new Error('invalid JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Only text channels and announcement channels in guilds the bot is in.
+async function getPanelChannel(channelId) {
+  const channel = await client.channels.fetch(channelId).catch(() => null);
+  if (!channel || !channel.guildId || !client.guilds.cache.has(channel.guildId)) return null;
+  if (!channel.isTextBased() || channel.isDMBased()) return null;
+  return channel;
+}
+
+async function handleApi(req, res, url) {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, panelHeaders());
+    return res.end();
+  }
+
+  if (!panelCodeOk(req)) {
+    return sendJson(res, 401, { error: 'Wrong code' });
+  }
+
+  try {
+    // GET /api/check
+    if (req.method === 'GET' && url.pathname === '/api/check') {
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // GET /api/guilds/:guildId/channels
+    const guildMatch = url.pathname.match(/^\/api\/guilds\/(\d+)\/channels$/);
+    if (req.method === 'GET' && guildMatch) {
+      const guild = client.guilds.cache.get(guildMatch[1]);
+      if (!guild) return sendJson(res, 404, { error: 'The bot is not in that server' });
+
+      const channels = await guild.channels.fetch();
+      const categories = new Map();
+      const names = new Map();
+      for (const ch of channels.values()) {
+        if (!ch) continue;
+        if (ch.type === ChannelType.GuildCategory) names.set(ch.id, ch.name);
+      }
+      for (const ch of channels.values()) {
+        if (!ch || !ch.isTextBased() || ch.isThread() || ch.isVoiceBased()) continue;
+        const key = ch.parentId || 'none';
+        if (!categories.has(key)) {
+          categories.set(key, { name: names.get(ch.parentId) || 'No category', channels: [] });
+        }
+        categories.get(key).channels.push({ id: ch.id, name: ch.name, position: ch.rawPosition });
+      }
+      const result = [...categories.values()].map(c => ({
+        name: c.name,
+        channels: c.channels.sort((a, b) => a.position - b.position).map(({ id, name }) => ({ id, name })),
+      }));
+      return sendJson(res, 200, { guild: guild.name, categories: result });
+    }
+
+    // GET /api/channels/:channelId/messages?limit=50
+    const readMatch = url.pathname.match(/^\/api\/channels\/(\d+)\/messages$/);
+    if (readMatch && req.method === 'GET') {
+      const channel = await getPanelChannel(readMatch[1]);
+      if (!channel) return sendJson(res, 404, { error: 'Channel not found' });
+
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 50, 1), 100);
+      const messages = await channel.messages.fetch({ limit });
+      const list = [...messages.values()].reverse().map(m => ({
+        id: m.id,
+        content: m.content,
+        timestamp: m.createdAt.toISOString(),
+        author: {
+          name: m.author.username,
+          bot: m.author.bot,
+          avatar: m.author.displayAvatarURL({ size: 64 }),
+        },
+        attachments: m.attachments.size,
+      }));
+      return sendJson(res, 200, { channel: channel.name, messages: list });
+    }
+
+    // POST /api/channels/:channelId/messages  { content }
+    if (readMatch && req.method === 'POST') {
+      const channel = await getPanelChannel(readMatch[1]);
+      if (!channel) return sendJson(res, 404, { error: 'Channel not found' });
+
+      const body = await readJsonBody(req);
+      const content = String(body.content || '').trim();
+      if (!content || content.length > 2000) {
+        return sendJson(res, 400, { error: 'Message must be 1 to 2000 characters' });
+      }
+      const sent = await channel.send({ content });
+      return sendJson(res, 200, { id: sent.id });
+    }
+
+    return sendJson(res, 404, { error: 'Not found' });
+  } catch (err) {
+    console.error('Panel API error:', err);
+    return sendJson(res, 500, { error: err.message });
+  }
+}
+
 client.login(TOKEN);
 
-// Web server: Render health check, plus the Roblox sign-in callback
+// Web server: Render health check, the web panel API, and the Roblox sign-in callback
 const port = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/') || req.method === 'OPTIONS') {
+      return handleApi(req, res, url);
+    }
+
     // Roblox sends the login back to the root URL with ?code=...&state=...
     const isCallback =
       req.url.startsWith('/callback') || new URL(req.url, 'http://localhost').searchParams.has('state');

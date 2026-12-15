@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server Panel</title>
+<style>
+  :root {
+    --bg: #313338; --side: #2b2d31; --side2: #1e1f22; --text: #dbdee1;
+    --muted: #949ba4; --accent: #5865f2; --hover: #35373c; --danger: #f23f42;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+
+  /* Gate */
+  #gate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--side2); z-index: 10; }
+  #gate form { background: var(--side); padding: 28px; border-radius: 8px; width: min(360px, 90vw); display: flex; flex-direction: column; gap: 12px; }
+  #gate h1 { margin: 0; font-size: 20px; }
+  #gate input { padding: 10px; border-radius: 4px; border: 0; background: var(--side2); color: var(--text); font-size: 16px; }
+  #gate .err { color: var(--danger); min-height: 1em; font-size: 13px; }
+  #gate .gate-btn { padding: 10px; border: 0; border-radius: 4px; background: var(--accent); color: #fff; font-size: 15px; cursor: pointer; }
+
+  /* Layout */
+  #app { display: none; height: 100%; }
+  #app.on { display: flex; }
+  #sidebar { width: 240px; background: var(--side); display: flex; flex-direction: column; flex-shrink: 0; }
+  #sidebar header { padding: 12px; border-bottom: 1px solid var(--side2); display: flex; flex-direction: column; gap: 6px; }
+  #sidebar header input { padding: 6px 8px; border-radius: 4px; border: 0; background: var(--side2); color: var(--text); width: 100%; }
+  #sidebar header button { padding: 6px; border: 0; border-radius: 4px; background: var(--accent); color: #fff; cursor: pointer; }
+  #guildName { font-weight: 700; padding: 0 2px; }
+  #channels { overflow-y: auto; padding: 8px; flex: 1; }
+  .cat { color: var(--muted); font-size: 12px; font-weight: 700; text-transform: uppercase; margin: 14px 6px 4px; }
+  .chan { display: block; width: 100%; text-align: left; background: none; border: 0; color: var(--muted); padding: 6px 8px; border-radius: 4px; cursor: pointer; font-size: 15px; }
+  .chan:hover { background: var(--hover); color: var(--text); }
+  .chan.active { background: var(--hover); color: #fff; }
+  .chan::before { content: "# "; opacity: .7; }
+
+  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #topbar { height: 48px; border-bottom: 1px solid var(--side2); display: flex; align-items: center; padding: 0 16px; font-weight: 700; gap: 10px; }
+  #topbar button { margin-left: auto; background: var(--side2); color: var(--text); border: 0; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
+  #messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { display: flex; gap: 12px; }
+  .msg img { width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0; }
+  .meta { display: flex; gap: 8px; align-items: baseline; }
+  .meta b { color: #fff; }
+  .bot { background: var(--accent); color: #fff; font-size: 10px; padding: 1px 4px; border-radius: 3px; font-weight: 700; }
+  .time { color: var(--muted); font-size: 12px; }
+  .content { white-space: pre-wrap; word-break: break-word; }
+  .att { color: var(--muted); font-size: 13px; font-style: italic; }
+  .status { color: var(--muted); text-align: center; margin: auto; }
+
+  #composer { padding: 12px 16px 16px; display: flex; gap: 8px; }
+  #composer textarea { flex: 1; resize: none; height: 44px; padding: 10px; border: 0; border-radius: 6px; background: #383a40; color: var(--text); font: inherit; }
+  #composer button { padding: 0 18px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  #composer button:disabled { opacity: .5; cursor: default; }
+
+  @media (max-width: 700px) { #sidebar { width: 170px; } }
+</style>
+</head>
+<body>
+
+<!-- Code gate. The code is checked by the bot server, not by this page. -->
+<div id="gate">
+  <form id="gateForm">
+    <h1>Enter code</h1>
+    <input id="codeInput" type="password" inputmode="numeric" autocomplete="off" placeholder="Code" required>
+    <button type="submit" class="gate-btn">Enter</button>
+    <div class="err" id="gateErr"></div>
+  </form>
+</div>
+
+<div id="app">
+  <aside id="sidebar">
+    <header>
+      <div id="guildName">Server</div>
+      <input id="guildInput" placeholder="Guild (server) ID" inputmode="numeric">
+      <button id="loadGuild">Load channels</button>
+    </header>
+    <nav id="channels"></nav>
+  </aside>
+
+  <section id="main">
+    <div id="topbar"><span id="chanName">Pick a channel</span><button id="refresh">Refresh</button></div>
+    <div id="messages"><div class="status">Pick a channel on the left to see its messages.</div></div>
+    <form id="composer">
+      <textarea id="msgInput" placeholder="Message this channel as the bot" maxlength="2000" disabled></textarea>
+      <button id="sendBtn" disabled>Send</button>
+    </form>
+  </section>
+</div>
+
+<script>
+// Base URL of the bot's Render web service, no trailing slash.
+const API_BASE = 'https://YOUR-BOT.onrender.com';
+
+const $ = id => document.getElementById(id);
+let code = sessionStorage.getItem('panelCode') || '';
+let currentChannel = null;
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(API_BASE + path, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', 'X-Panel-Code': code, ...(options.headers || {}) },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { status: res.status });
+  return body;
+}
+
+// ---- Gate ----
+function showApp() {
+  $('gate').style.display = 'none';
+  $('app').classList.add('on');
+  const savedGuild = localStorage.getItem('panelGuild');
+  if (savedGuild) { $('guildInput').value = savedGuild; loadGuild(); }
+}
+
+$('gateForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  code = $('codeInput').value.trim();
+  $('gateErr').textContent = '';
+  try {
+    await api('/api/check');
+    sessionStorage.setItem('panelCode', code);
+    showApp();
+  } catch (err) {
+    code = '';
+    $('gateErr').textContent = err.status === 401 ? 'Wrong code' : 'Could not reach the server: ' + err.message;
+  }
+});
+
+if (code) {
+  api('/api/check').then(showApp).catch(() => { sessionStorage.removeItem('panelCode'); code = ''; });
+}
+
+// ---- Channels ----
+async function loadGuild() {
+  const gid = $('guildInput').value.trim();
+  if (!/^\d+$/.test(gid)) { alert('Enter a numeric guild ID'); return; }
+  localStorage.setItem('panelGuild', gid);
+  $('channels').innerHTML = '<div class="status">Loading…</div>';
+  try {
+    const data = await api(`/api/guilds/${gid}/channels`);
+    $('guildName').textContent = data.guild;
+    $('channels').innerHTML = data.categories.map(cat =>
+      `<div class="cat">${esc(cat.name)}</div>` +
+      cat.channels.map(ch => `<button class="chan" data-id="${ch.id}">${esc(ch.name)}</button>`).join('')
+    ).join('') || '<div class="status">No text channels found.</div>';
+  } catch (err) {
+    $('channels').innerHTML = `<div class="status">${esc(err.message)}</div>`;
+  }
+}
+$('loadGuild').addEventListener('click', loadGuild);
+
+$('channels').addEventListener('click', e => {
+  const btn = e.target.closest('.chan');
+  if (!btn) return;
+  document.querySelectorAll('.chan.active').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  openChannel(btn.dataset.id, btn.textContent);
+});
+
+// ---- Messages ----
+async function openChannel(id, name) {
+  currentChannel = { id, name };
+  $('chanName').textContent = '# ' + name;
+  $('msgInput').disabled = false;
+  $('sendBtn').disabled = false;
+  await loadMessages();
+}
+
+async function loadMessages() {
+  if (!currentChannel) return;
+  const box = $('messages');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  try {
+    const data = await api(`/api/channels/${currentChannel.id}/messages?limit=50`);
+    box.innerHTML = data.messages.length
+      ? data.messages.map(m => `
+        <div class="msg">
+          <img src="${esc(m.author.avatar)}" alt="">
+          <div>
+            <div class="meta"><b>${esc(m.author.name)}</b>${m.author.bot ? '<span class="bot">BOT</span>' : ''}
+              <span class="time">${new Date(m.timestamp).toLocaleString()}</span></div>
+            ${m.content ? `<div class="content">${esc(m.content)}</div>` : ''}
+            ${m.attachments ? `<div class="att">${m.attachments} attachment(s)</div>` : ''}
+          </div>
+        </div>`).join('')
+      : '<div class="status">No messages yet.</div>';
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  } catch (err) {
+    box.innerHTML = `<div class="status">${esc(err.message)}</div>`;
+  }
+}
+
+$('refresh').addEventListener('click', loadMessages);
+
+$('composer').addEventListener('submit', async e => {
+  e.preventDefault();
+  const text = $('msgInput').value.trim();
+  if (!text || !currentChannel) return;
+  $('sendBtn').disabled = true;
+  try {
+    await api(`/api/channels/${currentChannel.id}/messages`, { method: 'POST', body: JSON.stringify({ content: text }) });
+    $('msgInput').value = '';
+    await loadMessages();
+    $('messages').scrollTop = $('messages').scrollHeight;
+  } catch (err) {
+    alert('Send failed: ' + err.message);
+  } finally {
+    $('sendBtn').disabled = false;
+  }
+});
+
+$('msgInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('composer').requestSubmit(); }
+});
+
+// Refresh messages every 10 seconds while a channel is open
+setInterval(() => { if (currentChannel && $('app').classList.contains('on')) loadMessages(); }, 10000);
+</script>
+</body>
+</html>
