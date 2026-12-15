@@ -3,11 +3,14 @@
 //   /unverify  - unlinks your own account
 //   /update    - sync a verified member's Discord roles to their Roblox group rank
 //   /promo, /demote - form: promote or demote a Roblox user one rank (HQ and Leadership only)
+//   /modaccept, /modpromotion - form: accept a join request into the mod group, or promote a mod-group member
+//                  (Leadership or the mod-group role only)
 //   /sticky, /unsticky - keep a role on a member so /update never removes it (admins only)
 //   Moderation - kick, ban, unban, timeout, untimeout, warn, warnings, purge, slowmode,
 //                lock, unlock, raidmode (Moderators and Admins)
 //   Anti-raid  - join-spike detection, raid mode, and anti-spam timeouts
-// Mod, admin, and sticky roles are never removed by /update.
+// /update also sets Mod (rank above 5) and Admin (rank above 10) from the mod group rank.
+// Sticky roles are never removed by /update.
 // Every action is logged to LOG_CHANNEL_ID.
 // Runs on Render as a Web Service. It also serves the Roblox sign-in callback at the root URL.
 
@@ -23,7 +26,15 @@ const {
   ButtonStyle,
   EmbedBuilder,
 } = require('discord.js');
-const { promoteUser, demoteUser, getRankById, getGroupRoles } = require('./roblox');
+const {
+  promoteUser,
+  demoteUser,
+  getRankById,
+  getGroupRoles,
+  getUserByName,
+  acceptJoinRequest,
+  MOD_GROUP_ID,
+} = require('./roblox');
 const { createVerifyLink, takeState, exchangeCodeForRobloxUser } = require('./oauth');
 const {
   init: initDb,
@@ -44,9 +55,14 @@ if (!TOKEN) throw new Error('TOKEN environment variable is missing');
 const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1582212984724263104';
 
 // Staff roles. Moderators and Admins can use mod commands. Admins can also use /sticky and /unsticky.
+// /update sets these from the mod group rank.
 const MOD_ROLE_ID = process.env.MOD_ROLE_ID || '1582503247459917956';
 const ADMIN_ROLE_ID = process.env.ADMIN_ROLE_ID || '1582503335989215414';
-const PROTECTED_ROLE_IDS = new Set([MOD_ROLE_ID, ADMIN_ROLE_ID]);
+
+// Role that can use /modaccept and /modpromotion, in addition to the Leadership role.
+const MOD_GROUP_PERMISSION_ROLE_ID = '1582502020768731217';
+const MOD_RANK_FOR_MOD_ROLE = 5; // mod group rank above this gets the Mod role
+const MOD_RANK_FOR_ADMIN_ROLE = 10; // mod group rank above this gets the Admin role
 
 // Anti-raid and anti-spam settings
 const JOIN_WINDOW_MS = 10_000; // look back 10 seconds
@@ -112,6 +128,14 @@ function isAdmin(member) {
   return member.roles.cache.has(ADMIN_ROLE_ID);
 }
 
+// /modaccept and /modpromotion: Leadership role, or the mod group permission role.
+function canUseModGroupCommands(member) {
+  return (
+    member.roles.cache.has(MOD_GROUP_PERMISSION_ROLE_ID) ||
+    member.roles.cache.some(r => cleanRoleName(r.name) === 'leadership')
+  );
+}
+
 function buildRankModal(customId, title) {
   const modal = new ModalBuilder().setCustomId(customId).setTitle(title);
   const usernameInput = new TextInputBuilder()
@@ -163,7 +187,7 @@ async function logAction(action, targetName, oldRole, newRole, by) {
 //   - Military Personal at rank 10+
 //   - a bracket role (Highranks, Division Lead, Headquarters, Leadership) for higher ranks
 //   - the Discord role whose name matches their exact Roblox role
-// Roles that don't belong to this system are left alone. Mod, admin, and sticky roles are never removed.
+// Roles that don't belong to this system are left alone. Sticky roles are never removed.
 async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleNames) {
   await guild.roles.fetch();
 
@@ -189,13 +213,12 @@ async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleName
   }
 
   const stickyIds = new Set(await getStickyRoles(member.id));
-  const isProtected = id => PROTECTED_ROLE_IDS.has(id) || stickyIds.has(id);
 
   const toRemove = [...managedIds].filter(
-    id => !desiredIds.has(id) && member.roles.cache.has(id) && !isProtected(id)
+    id => !desiredIds.has(id) && member.roles.cache.has(id) && !stickyIds.has(id)
   );
   const kept = [...managedIds].filter(
-    id => !desiredIds.has(id) && member.roles.cache.has(id) && isProtected(id)
+    id => !desiredIds.has(id) && member.roles.cache.has(id) && stickyIds.has(id)
   ).length;
   const toAdd = [...desiredIds].filter(id => !member.roles.cache.has(id));
 
@@ -203,6 +226,49 @@ async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleName
   if (toAdd.length) await member.roles.add(toAdd);
 
   return { added: toAdd.length, removed: toRemove.length, kept, missing };
+}
+
+// Sets the Mod and Admin roles from the member's mod group rank, and gives them the Discord role
+// matching their exact mod group role. Roles whose names also belong to the main group are left alone.
+//   rank above 5  -> Mod role
+//   rank above 10 -> Admin role (and Mod role)
+async function syncModRoles(guild, member, modRank, modRoleName, modGroupRoleNames, mainGroupRoleNames) {
+  await guild.roles.fetch();
+
+  const mainKeys = new Set([...BRACKET_ROLE_NAMES, ...mainGroupRoleNames].map(cleanRoleName));
+  const modKeys = new Set(modGroupRoleNames.map(cleanRoleName).filter(k => !mainKeys.has(k)));
+
+  const idByKey = new Map();
+  const modGroupIds = new Set();
+  for (const role of guild.roles.cache.values()) {
+    const key = cleanRoleName(role.name);
+    if (!idByKey.has(key)) idByKey.set(key, role.id);
+    if (modKeys.has(key)) modGroupIds.add(role.id);
+  }
+
+  const wanted = new Set();
+  if (modRank > MOD_RANK_FOR_MOD_ROLE) wanted.add(MOD_ROLE_ID);
+  if (modRank > MOD_RANK_FOR_ADMIN_ROLE) wanted.add(ADMIN_ROLE_ID);
+
+  const missing = [];
+  if (modRank > 0 && modRoleName) {
+    const id = idByKey.get(cleanRoleName(modRoleName));
+    if (id) wanted.add(id);
+    else missing.push(modRoleName);
+  }
+
+  const stickyIds = new Set(await getStickyRoles(member.id));
+  const candidates = new Set([...modGroupIds, MOD_ROLE_ID, ADMIN_ROLE_ID]);
+
+  const toRemove = [...candidates].filter(
+    id => !wanted.has(id) && member.roles.cache.has(id) && !stickyIds.has(id)
+  );
+  const toAdd = [...wanted].filter(id => !member.roles.cache.has(id));
+
+  if (toRemove.length) await member.roles.remove(toRemove);
+  if (toAdd.length) await member.roles.add(toAdd);
+
+  return { added: toAdd.length, removed: toRemove.length, missing };
 }
 
 async function handleVerify(interaction) {
@@ -251,11 +317,25 @@ async function handleUpdate(interaction) {
     groupRoleNames
   );
 
+  // Mod group: Mod and Admin roles, plus the Discord role for their exact mod group role.
+  const modInfo = await getRankById(link.robloxId, MOD_GROUP_ID);
+  const modGroupRoles = await getGroupRoles(MOD_GROUP_ID);
+  const modResult = await syncModRoles(
+    guild,
+    member,
+    modInfo.rank,
+    modInfo.rank > 0 ? modInfo.roleName : null,
+    modGroupRoles.map(r => r.name),
+    groupRoleNames
+  );
+
   let reply =
-    `Synced **${member.user.username}** with **${link.robloxName}** (${info.roleName}, rank ${info.rank}).\n` +
-    `Added ${result.added}, removed ${result.removed} role(s). Kept ${result.kept} protected or sticky role(s).`;
-  if (result.missing.length) {
-    reply += `\nNo Discord role found for: ${result.missing.join(', ')}`;
+    `Synced **${member.user.username}** with **${link.robloxName}**.\n` +
+    `Main group: ${info.roleName} (rank ${info.rank}). Added ${result.added}, removed ${result.removed}, kept ${result.kept} sticky role(s).\n` +
+    `Mod group: ${modInfo.roleName} (rank ${modInfo.rank}). Added ${modResult.added}, removed ${modResult.removed}.`;
+  const missing = [...result.missing, ...modResult.missing];
+  if (missing.length) {
+    reply += `\nNo Discord role found for: ${missing.join(', ')}`;
   }
   return interaction.editReply(reply);
 }
@@ -618,6 +698,22 @@ client.on('interactionCreate', async interaction => {
       }
     }
 
+    if (name === 'modaccept' || name === 'modpromotion') {
+      if (!canUseModGroupCommands(interaction.member)) {
+        return interaction.reply({
+          content: 'Only Leadership or the mod group role can use this command.',
+          flags: 64,
+        });
+      }
+      const isAccept = name === 'modaccept';
+      return interaction.showModal(
+        buildRankModal(
+          isAccept ? 'modaccept_modal' : 'modpromotion_modal',
+          isAccept ? 'Accept Into Mod Group' : 'Promote in Mod Group'
+        )
+      );
+    }
+
     if (name === 'sticky' || name === 'unsticky') {
       if (!isAdmin(interaction.member)) {
         return interaction.reply({ content: 'Only Admins can use this command.', flags: 64 });
@@ -636,6 +732,39 @@ client.on('interactionCreate', async interaction => {
       }
       return handleModCommand(interaction);
     }
+  }
+
+  // ---- Mod group form submissions ----
+  if (interaction.isModalSubmit() && (interaction.customId === 'modaccept_modal' || interaction.customId === 'modpromotion_modal')) {
+    const isAccept = interaction.customId === 'modaccept_modal';
+    await interaction.deferReply({ flags: 64 });
+    const username = interaction.fields.getTextInputValue('username').trim();
+    try {
+      if (isAccept) {
+        const user = await getUserByName(username);
+        await acceptJoinRequest(user.id, MOD_GROUP_ID);
+        await logEmbed('Mod group: accepted', COLOR_GOOD, [
+          ['Roblox user', user.name],
+          ['Group', MOD_GROUP_ID],
+          ['By', interaction.user.tag],
+        ]);
+        await interaction.editReply(`Accepted **${user.name}** into the mod group.`);
+      } else {
+        const result = await promoteUser(username, MOD_GROUP_ID);
+        await logEmbed('Mod group: promotion', COLOR_GOOD, [
+          ['Roblox user', result.name],
+          ['Change', `${result.oldRole} -> ${result.newRole}`],
+          ['By', interaction.user.tag],
+        ]);
+        await interaction.editReply(
+          `Promoted **${result.name}** in the mod group from **${result.oldRole}** to **${result.newRole}**.`
+        );
+      }
+    } catch (err) {
+      console.error(isAccept ? 'Mod accept failed:' : 'Mod promotion failed:', err);
+      await interaction.editReply(`${isAccept ? 'Accept' : 'Promotion'} failed: ${err.message}`);
+    }
+    return;
   }
 
   // ---- Form submissions ----
