@@ -28,23 +28,8 @@ if (!TOKEN) throw new Error('TOKEN environment variable is missing');
 
 const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1582212984724263104';
 
-// Saved Discord <-> Roblox links. Set DATA_FILE to a path on a persistent disk,
-// otherwise the file is lost whenever Render redeploys the service.
-const LINKS_FILE = process.env.DATA_FILE || path.join(__dirname, 'links.json');
-
-function loadLinks() {
-  try {
-    return JSON.parse(fs.readFileSync(LINKS_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
-function saveLinks(links) {
-  fs.writeFileSync(LINKS_FILE, JSON.stringify(links, null, 2));
-}
-
-let links = loadLinks();
+// Discord <-> Roblox links are stored in Neon (see db.js).
+const { init: initDb, getLink, setLink, deleteLink } = require('./db');
 
 // Discord role names used for the rank brackets. Matched after removing the emoji prefix.
 const PERSONAL_ROLE = 'Military Personal'; // rank 10
@@ -155,9 +140,10 @@ async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleName
 async function handleVerify(interaction) {
   const discordId = interaction.user.id;
 
-  if (links[discordId]) {
+  const existing = await getLink(discordId);
+  if (existing) {
     return interaction.editReply(
-      `You're already linked to **${links[discordId].robloxName}**. Ask an admin if that's wrong.`
+      `You're already linked to **${existing.robloxName}**. Ask an admin if that's wrong.`
     );
   }
 
@@ -175,7 +161,7 @@ async function handleVerify(interaction) {
 
 async function handleUpdate(interaction) {
   const targetUser = interaction.options.getUser('member') || interaction.user;
-  const link = links[targetUser.id];
+  const link = await getLink(targetUser.id);
 
   if (!link) {
     return interaction.editReply(
@@ -229,12 +215,12 @@ client.on('interactionCreate', async interaction => {
 
     if (interaction.commandName === 'unverify') {
       const discordId = interaction.user.id;
-      if (!links[discordId]) {
+      const existing = await getLink(discordId);
+      if (!existing) {
         return interaction.reply({ content: "You're not verified, so there's nothing to unlink.", flags: 64 });
       }
-      const oldName = links[discordId].robloxName;
-      delete links[discordId];
-      saveLinks(links);
+      const oldName = existing.robloxName;
+      await deleteLink(discordId);
       return interaction.reply({ content: `Unlinked **${oldName}**. Run /verify to link an account again.`, flags: 64 });
     }
 
@@ -291,8 +277,7 @@ async function handleCallback(req, res) {
 
   try {
     const { robloxId, robloxName } = await exchangeCodeForRobloxUser(code);
-    links[discordId] = { robloxId, robloxName };
-    saveLinks(links);
+    await setLink(discordId, robloxId, robloxName);
 
     try {
       const user = await client.users.fetch(discordId);
@@ -307,6 +292,13 @@ async function handleCallback(req, res) {
     return sendPage(res, 500, 'Verification failed', 'Something went wrong. Try /verify again in a few minutes.');
   }
 }
+
+initDb()
+  .then(() => console.log('Database ready'))
+  .catch(err => {
+    console.error('Database setup failed:', err);
+    process.exit(1);
+  });
 
 client.login(TOKEN);
 
