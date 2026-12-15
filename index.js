@@ -1,15 +1,14 @@
 // Discord bot:
-//   /verify  - link your Discord account to your Roblox account (proved by a code in your Roblox About)
+//   /verify  - gives a "Verify with Roblox" button. Roblox login links the account.
 //   /promo   - form: promote a Roblox user one rank up
 //   /demote  - form: demote a Roblox user one rank down
 //   /update  - sync a verified member's Discord rank roles to their Roblox group rank
 // Every promotion and demotion is logged to LOG_CHANNEL_ID.
-// Runs on Render as a Web Service (it also serves a health-check page, which Render needs).
+// Runs on Render as a Web Service. It also serves /callback for the Roblox login.
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const {
   Client,
   GatewayIntentBits,
@@ -17,22 +16,19 @@ const {
   TextInputBuilder,
   TextInputStyle,
   ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   EmbedBuilder,
 } = require('discord.js');
-const {
-  promoteUser,
-  demoteUser,
-  getUserByName,
-  getProfilePage,
-  getRankById,
-} = require('./roblox');
+const { promoteUser, demoteUser, getUserByName, getRankById } = require('./roblox');
+const { createVerifyLink, takeState, exchangeCodeForRobloxUser } = require('./oauth');
 
 const TOKEN = process.env.TOKEN;
 if (!TOKEN) throw new Error('TOKEN environment variable is missing');
 
 const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1582212984724263104';
 
-// Saved Discord <-> Roblox links. Set DATA_FILE to a path on a persistent disk (see notes),
+// Saved Discord <-> Roblox links. Set DATA_FILE to a path on a persistent disk,
 // otherwise the file is lost whenever Render redeploys the service.
 const LINKS_FILE = process.env.DATA_FILE || path.join(__dirname, 'links.json');
 
@@ -49,10 +45,6 @@ function saveLinks(links) {
 }
 
 let links = loadLinks();
-
-// Verification codes waiting to be checked: discordId -> { robloxId, robloxName, code, expires }
-const pending = new Map();
-const CODE_TTL_MS = 15 * 60 * 1000;
 
 // Discord role for each bracket. Matched on the end of the role name, so the emoji prefix doesn't matter.
 const BRACKET_ROLES = {
@@ -119,17 +111,17 @@ async function logAction(action, targetName, oldRole, newRole, by) {
 async function syncDiscordRoles(guild, member, rank) {
   await guild.roles.fetch();
 
-  const idByName = {};
+  const idByBracket = {};
   for (const [bracket, suffix] of Object.entries(BRACKET_ROLES)) {
     const role = guild.roles.cache.find(r => r.name.trim().endsWith(suffix));
     if (!role) throw new Error(`no Discord role ending in "${suffix}" in this server`);
-    idByName[bracket] = role.id;
+    idByBracket[bracket] = role.id;
   }
 
   const desiredBracket = bracketFor(rank);
-  const desiredId = desiredBracket ? idByName[desiredBracket] : null;
+  const desiredId = desiredBracket ? idByBracket[desiredBracket] : null;
 
-  const bracketIds = Object.values(idByName);
+  const bracketIds = Object.values(idByBracket);
   const toRemove = bracketIds.filter(id => id !== desiredId && member.roles.cache.has(id));
   const toAdd = desiredId && !member.roles.cache.has(desiredId) ? [desiredId] : [];
 
@@ -148,41 +140,16 @@ async function handleVerify(interaction) {
     );
   }
 
-  const robloxName = interaction.options.getString('roblox', true).trim();
-  const user = await getUserByName(robloxName);
+  const link = createVerifyLink(discordId);
+  const button = new ButtonBuilder()
+    .setLabel('Verify with Roblox')
+    .setStyle(ButtonStyle.Link)
+    .setURL(link);
 
-  const waiting = pending.get(discordId);
-  const stillValid =
-    waiting && waiting.robloxId === user.id && waiting.expires > Date.now();
-
-  // Step 1: give them a code to put in their Roblox About section
-  if (!stillValid) {
-    const code = 'VERIFY-' + crypto.randomBytes(3).toString('hex').toUpperCase();
-    pending.set(discordId, {
-      robloxId: user.id,
-      robloxName: user.name,
-      code,
-      expires: Date.now() + CODE_TTL_MS,
-    });
-    return interaction.editReply(
-      `To link **${user.name}**, add this code to your Roblox profile's About section:\n\`${code}\`\n` +
-        `Then run /verify again with the same username within 15 minutes. You can remove the code after that.`
-    );
-  }
-
-  // Step 2: check the About section for the code
-  const profileHtml = await getProfilePage(user.id);
-  if (!profileHtml.includes(waiting.code)) {
-    return interaction.editReply(
-      `The code \`${waiting.code}\` isn't in **${user.name}**'s About section yet. Add it, save, and try again.`
-    );
-  }
-
-  links[discordId] = { robloxId: user.id, robloxName: user.name };
-  saveLinks(links);
-  pending.delete(discordId);
-
-  return interaction.editReply(`Verified! You're linked to **${user.name}**. Admins can now run /update on you.`);
+  return interaction.editReply({
+    content: 'Click the button and sign in to Roblox to link your account. The link expires in 10 minutes.',
+    components: [new ActionRowBuilder().addComponents(button)],
+  });
 }
 
 async function handleUpdate(interaction) {
@@ -191,7 +158,7 @@ async function handleUpdate(interaction) {
 
   if (!link) {
     return interaction.editReply(
-      `${targetUser.username} isn't verified yet. They need to run /verify with their Roblox username first.`
+      `${targetUser.username} isn't verified yet. They need to run /verify first.`
     );
   }
 
@@ -267,13 +234,50 @@ client.on('interactionCreate', async interaction => {
   }
 });
 
+function sendPage(res, status, title, message) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(`<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>${title}</h2><p>${message}</p></body></html>`);
+}
+
+// Roblox sends the user here after they sign in.
+async function handleCallback(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const code = url.searchParams.get('code');
+  const discordId = takeState(url.searchParams.get('state') || '');
+
+  if (!code || !discordId) {
+    return sendPage(res, 400, 'Link expired', 'Run /verify in Discord again to get a new link.');
+  }
+
+  try {
+    const { robloxId, robloxName } = await exchangeCodeForRobloxUser(code);
+    links[discordId] = { robloxId, robloxName };
+    saveLinks(links);
+
+    try {
+      const user = await client.users.fetch(discordId);
+      await user.send(`You're verified! Linked to **${robloxName}**. Admins can now run /update on you.`);
+    } catch (err) {
+      console.error('Could not DM the user:', err.message);
+    }
+
+    return sendPage(res, 200, 'Verified', `Linked to ${robloxName}. You can close this tab.`);
+  } catch (err) {
+    console.error('Callback failed:', err);
+    return sendPage(res, 500, 'Verification failed', 'Something went wrong. Try /verify again in a few minutes.');
+  }
+}
+
 client.login(TOKEN);
 
-// Health-check web server for Render
+// Web server: Render health check, plus the Roblox login callback
 const port = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
+    if (req.url.startsWith('/callback')) {
+      return handleCallback(req, res);
+    }
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('promo bot is running');
   })
-  .listen(port, () => console.log(`Health check listening on ${port}`));
+  .listen(port, () => console.log(`Web server listening on ${port}`));
