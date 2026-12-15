@@ -33,6 +33,17 @@ const commands = [
     .addUserOption(o => o.setName('member').setDescription('Member to update (defaults to you)').setRequired(false))
     .toJSON(),
 
+  // ---- Mod group (Leadership or the mod-group role only) ----
+  new SlashCommandBuilder()
+    .setName('modaccept')
+    .setDescription('Accept a Roblox user’s join request into the mod group')
+    .toJSON(),
+
+  new SlashCommandBuilder()
+    .setName('modpromotion')
+    .setDescription('Promote a Roblox user one rank in the mod group')
+    .toJSON(),
+
   // ---- Sticky roles (admins only) ----
   new SlashCommandBuilder()
     .setName('sticky')
