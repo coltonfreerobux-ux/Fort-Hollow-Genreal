@@ -1,11 +1,15 @@
 // Discord bot:
+//   /verify  - link your Discord account to your Roblox account (proved by a code in your Roblox About)
 //   /promo   - form: promote a Roblox user one rank up
 //   /demote  - form: demote a Roblox user one rank down
-//   /update  - sync a member's Discord rank roles to their Roblox group rank
+//   /update  - sync a verified member's Discord rank roles to their Roblox group rank
 // Every promotion and demotion is logged to LOG_CHANNEL_ID.
 // Runs on Render as a Web Service (it also serves a health-check page, which Render needs).
 
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const {
   Client,
   GatewayIntentBits,
@@ -15,16 +19,48 @@ const {
   ActionRowBuilder,
   EmbedBuilder,
 } = require('discord.js');
-const { promoteUser, demoteUser, getRankByName } = require('./roblox');
+const {
+  promoteUser,
+  demoteUser,
+  getUserByName,
+  getUserProfile,
+  getRankById,
+} = require('./roblox');
 
 const TOKEN = process.env.TOKEN;
 if (!TOKEN) throw new Error('TOKEN environment variable is missing');
 
-const GUILD_ID = process.env.GUILD_ID;
 const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1582212984724263104';
 
-// Discord roles are matched by name: a role named "10", "18", "21", or "25".
-const BRACKET_NAMES = ['10', '18', '21', '25'];
+// Saved Discord <-> Roblox links. Set DATA_FILE to a path on a persistent disk (see notes),
+// otherwise the file is lost whenever Render redeploys the service.
+const LINKS_FILE = process.env.DATA_FILE || path.join(__dirname, 'links.json');
+
+function loadLinks() {
+  try {
+    return JSON.parse(fs.readFileSync(LINKS_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveLinks(links) {
+  fs.writeFileSync(LINKS_FILE, JSON.stringify(links, null, 2));
+}
+
+let links = loadLinks();
+
+// Verification codes waiting to be checked: discordId -> { robloxId, robloxName, code, expires }
+const pending = new Map();
+const CODE_TTL_MS = 15 * 60 * 1000;
+
+// Discord role for each bracket. Matched on the end of the role name, so the emoji prefix doesn't matter.
+const BRACKET_ROLES = {
+  '10': 'Military Personal',
+  '18': 'Military Highranks',
+  '21': 'Division Lead',
+  '25': 'Military Headquarters',
+};
 
 // Roblox rank -> bracket.
 //   10-18 -> role 10
@@ -84,10 +120,10 @@ async function syncDiscordRoles(guild, member, rank) {
   await guild.roles.fetch();
 
   const idByName = {};
-  for (const name of BRACKET_NAMES) {
-    const role = guild.roles.cache.find(r => r.name === name);
-    if (!role) throw new Error(`no Discord role named "${name}" in this server`);
-    idByName[name] = role.id;
+  for (const [bracket, suffix] of Object.entries(BRACKET_ROLES)) {
+    const role = guild.roles.cache.find(r => r.name.trim().endsWith(suffix));
+    if (!role) throw new Error(`no Discord role ending in "${suffix}" in this server`);
+    idByName[bracket] = role.id;
   }
 
   const desiredBracket = bracketFor(rank);
@@ -103,6 +139,77 @@ async function syncDiscordRoles(guild, member, rank) {
   return { desiredBracket, added: toAdd.length, removed: toRemove.length };
 }
 
+async function handleVerify(interaction) {
+  const discordId = interaction.user.id;
+
+  if (links[discordId]) {
+    return interaction.editReply(
+      `You're already linked to **${links[discordId].robloxName}**. Ask an admin if that's wrong.`
+    );
+  }
+
+  const robloxName = interaction.options.getString('roblox', true).trim();
+  const user = await getUserByName(robloxName);
+
+  const waiting = pending.get(discordId);
+  const stillValid =
+    waiting && waiting.robloxId === user.id && waiting.expires > Date.now();
+
+  // Step 1: give them a code to put in their Roblox About section
+  if (!stillValid) {
+    const code = 'VERIFY-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    pending.set(discordId, {
+      robloxId: user.id,
+      robloxName: user.name,
+      code,
+      expires: Date.now() + CODE_TTL_MS,
+    });
+    return interaction.editReply(
+      `To link **${user.name}**, add this code to your Roblox profile's About section:\n\`${code}\`\n` +
+        `Then run /verify again with the same username within 15 minutes. You can remove the code after that.`
+    );
+  }
+
+  // Step 2: check the About section for the code
+  const profile = await getUserProfile(user.id);
+  if (!(profile.description || '').includes(waiting.code)) {
+    return interaction.editReply(
+      `The code \`${waiting.code}\` isn't in **${user.name}**'s About section yet. Add it, save, and try again.`
+    );
+  }
+
+  links[discordId] = { robloxId: user.id, robloxName: user.name };
+  saveLinks(links);
+  pending.delete(discordId);
+
+  return interaction.editReply(`Verified! You're linked to **${user.name}**. Admins can now run /update on you.`);
+}
+
+async function handleUpdate(interaction) {
+  const targetUser = interaction.options.getUser('member') || interaction.user;
+  const link = links[targetUser.id];
+
+  if (!link) {
+    return interaction.editReply(
+      `${targetUser.username} isn't verified yet. They need to run /verify with their Roblox username first.`
+    );
+  }
+
+  const guild = interaction.guild;
+  const member = await guild.members.fetch(targetUser.id);
+  const info = await getRankById(link.robloxId);
+  const result = await syncDiscordRoles(guild, member, info.rank);
+
+  const bracketText = result.desiredBracket
+    ? `role ${result.desiredBracket}`
+    : 'no rank role (below rank 10)';
+
+  return interaction.editReply(
+    `Synced **${member.user.username}** with **${link.robloxName}** (${info.roleName}, rank ${info.rank}).\n` +
+      `Target: ${bracketText}. Added ${result.added}, removed ${result.removed} rank role(s).`
+  );
+}
+
 client.on('interactionCreate', async interaction => {
   // ---- Slash commands ----
   if (interaction.isChatInputCommand()) {
@@ -114,31 +221,24 @@ client.on('interactionCreate', async interaction => {
       return interaction.showModal(buildRankModal('demote_modal', 'Demote Roblox User'));
     }
 
+    if (interaction.commandName === 'verify') {
+      await interaction.deferReply({ flags: 64 });
+      try {
+        return await handleVerify(interaction);
+      } catch (err) {
+        console.error('Verify failed:', err);
+        return interaction.editReply(`Verification failed: ${err.message}`);
+      }
+    }
+
     if (interaction.commandName === 'update') {
       await interaction.deferReply({ flags: 64 });
       try {
-        const robloxName = interaction.options.getString('roblox', true).trim();
-        const targetUser = interaction.options.getUser('member') || interaction.user;
-
-        const guild = interaction.guild;
-        const member = await guild.members.fetch(targetUser.id);
-
-        const info = await getRankByName(robloxName);
-        const result = await syncDiscordRoles(guild, member, info.rank);
-
-        const bracketText = result.desiredBracket
-          ? `role ${result.desiredBracket}`
-          : 'no rank role (below rank 10)';
-
-        await interaction.editReply(
-          `Synced **${member.user.username}** with **${info.name}** (${info.roleName}, rank ${info.rank}).\n` +
-            `Target: ${bracketText}. Added ${result.added}, removed ${result.removed} rank role(s).`
-        );
+        return await handleUpdate(interaction);
       } catch (err) {
         console.error('Update failed:', err);
-        await interaction.editReply(`Update failed: ${err.message}`);
+        return interaction.editReply(`Update failed: ${err.message}`);
       }
-      return;
     }
   }
 
