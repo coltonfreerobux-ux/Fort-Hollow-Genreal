@@ -88,6 +88,32 @@ async function setUserRole(userId, roleId, groupId = GROUP_ID) {
   }
 }
 
+// Sets a group member to the role whose rank number is exactly rankNumber.
+// Only moves someone who is in the group and currently below that rank.
+async function setRankNumber(userId, rankNumber, groupId = GROUP_ID) {
+  const current = await getUserGroupRole(userId, groupId);
+  if (!current) {
+    return { ok: false, message: 'You are not in the Fort Harlow Military group yet. Join the group first, then claim again.' };
+  }
+  if (current.rank >= rankNumber) {
+    return { ok: false, message: `You are already ${current.name} (rank ${current.rank}), which is rank ${rankNumber} or higher.` };
+  }
+
+  const roles = await getGroupRoles(groupId);
+  const target = roles.find(r => r.rank === rankNumber);
+  if (!target) {
+    return { ok: false, message: `The group has no role at rank ${rankNumber}. Tell an admin.` };
+  }
+
+  await setUserRole(userId, target.id, groupId);
+  return {
+    ok: true,
+    message: `You have been ranked to ${target.name} (rank ${rankNumber}). The rank tag in game can take a few minutes to update.`,
+    oldRole: current.name,
+    newRole: target.name,
+  };
+}
+
 async function changeRank(username, direction, groupId = GROUP_ID) {
   const user = await getUserByName(username);
 
@@ -155,4 +181,5 @@ module.exports = {
   getUserByName,
   getRankById,
   getGroupRoles,
+  setRankNumber,
 };
