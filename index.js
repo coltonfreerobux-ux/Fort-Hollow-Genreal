@@ -15,6 +15,7 @@
 // Runs on Render as a Web Service. It also serves the Roblox sign-in callback at the root URL.
 
 const http = require('http');
+const crypto = require('crypto');
 const {
   Client,
   GatewayIntentBits,
@@ -33,6 +34,8 @@ const {
   getGroupRoles,
   getUserByName,
   acceptJoinRequest,
+  setRankNumber,
+  MAIN_GROUP_ID,
   MOD_GROUP_ID,
 } = require('./roblox');
 const { createVerifyLink, takeState, exchangeCodeForRobloxUser } = require('./oauth');
@@ -901,6 +904,53 @@ async function handleCallback(req, res) {
   }
 }
 
+// Called by the Roblox game when a player finishes Basic Training and presses Claim Rank.
+// Sets their main-group rank to rank 11. Protected by the TRAINING_SECRET header.
+async function handleTrainingClaim(req, res) {
+  const sendJson = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  if (req.method !== 'POST') return sendJson(405, { ok: false, message: 'POST only' });
+
+  const expected = process.env.TRAINING_SECRET || '';
+  if (!expected) return sendJson(503, { ok: false, message: 'TRAINING_SECRET is not set on the bot' });
+
+  const given = Buffer.from(String(req.headers['x-training-secret'] || ''));
+  const want = Buffer.from(expected);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+    return sendJson(401, { ok: false, message: 'Bad secret' });
+  }
+
+  let raw = '';
+  for await (const chunk of req) {
+    raw += chunk;
+    if (raw.length > 10000) return sendJson(413, { ok: false, message: 'Body too large' });
+  }
+
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return sendJson(400, { ok: false, message: 'Body must be JSON' });
+  }
+
+  const userId = Number(data.userId);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return sendJson(400, { ok: false, message: 'Bad userId' });
+  }
+
+  try {
+    const result = await setRankNumber(userId, 11, MAIN_GROUP_ID);
+    console.log(`Training claim for ${userId}: ${result.message}`);
+    return sendJson(result.ok ? 200 : 400, result);
+  } catch (err) {
+    console.error('Training claim failed:', err);
+    return sendJson(500, { ok: false, message: 'Rank change failed. Tell an admin.' });
+  }
+}
+
 initDb()
   .then(() => console.log('Database ready'))
   .catch(err => {
@@ -914,6 +964,9 @@ client.login(TOKEN);
 const port = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
+    if (req.url.split('?')[0] === '/training/claim') {
+      return handleTrainingClaim(req, res);
+    }
     // Roblox sends the login back to the root URL with ?code=...&state=...
     const isCallback =
       req.url.startsWith('/callback') || new URL(req.url, 'http://localhost').searchParams.has('state');
