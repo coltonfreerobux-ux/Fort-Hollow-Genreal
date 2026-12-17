@@ -73,6 +73,52 @@ const IA_ROLE_NAME = '🏛️| IA';
 const IA_RANK_MIN_EXCLUSIVE = 5;
 const IA_RANK_MAX_EXCLUSIVE = 11;
 
+// Special Weapons and Tactics group: rank above 5 gets the Discord role for the group's rank 5 role
+// (|⚔️| SWAT) plus the Discord role for their own role in that group.
+const NEW_GROUP_ID = 908545722;
+const NEW_GROUP_BASE_RANK = 5;
+const NEW_GROUP_MIN_EXCLUSIVE = 5;
+
+// Verification roles. Verified is given on /verify and taken on /unverify.
+// Unverified is given when someone joins and on /unverify, and taken when they verify.
+const GUILD_ID = process.env.GUILD_ID || '';
+const VERIFIED_ROLE_ID = '1582553949188399214';
+const UNVERIFIED_ROLE_ID = '1582852955235950793';
+
+// Main group abbreviations for nicknames. Keys are cleaned role names (see cleanRoleName).
+const MAIN_RANK_ABV = {
+  guest: 'GST',
+  member: 'MBR',
+  owner: 'OWN',
+  'military personal': 'MPR',
+  'private class 1': 'PC1',
+  'private class 2': 'PC2',
+  'private class 3': 'PC3',
+  'private class 4': 'PC4',
+  'private class 5': 'PC5',
+  sergeant: 'SGT',
+  officer: 'OFC',
+  corporal: 'CPL',
+  'staff sergeant': 'SSG',
+  'military highranks': 'HRK',
+  captain: 'CPT',
+  major: 'MAJ',
+  'division lead': 'DLD',
+  'lieutenant colonel': 'LTC',
+  colonel: 'COL',
+  'military headquarters': 'MHQ',
+  'brigadier general': 'BGN',
+  'major general': 'MGN',
+  'lieutenant general': 'LGN',
+  general: 'GEN',
+  leadership: 'LDR',
+  'chief of staff': 'COS',
+  developer: 'DEV',
+  'project lead': 'PLD',
+  admin: 'ADM',
+  'co-owner': 'COW',
+};
+
 // Anti-raid and anti-spam settings
 const JOIN_WINDOW_MS = 10_000; // look back 10 seconds
 const JOIN_LIMIT = 8; // this many joins inside the window turns raid mode on
@@ -234,7 +280,7 @@ async function syncDiscordRoles(guild, member, rank, rankRoleName, groupRoleName
   if (toRemove.length) await member.roles.remove(toRemove);
   if (toAdd.length) await member.roles.add(toAdd);
 
-  return { added: toAdd.length, removed: toRemove.length, kept, missing };
+  return { addedIds: toAdd, removedIds: toRemove, kept, missing };
 }
 
 // Sets the Mod and Admin roles from the member's mod group rank, and gives them the Discord role
@@ -277,13 +323,12 @@ async function syncModRoles(guild, member, modRank, modRoleName, modGroupRoleNam
   if (toRemove.length) await member.roles.remove(toRemove);
   if (toAdd.length) await member.roles.add(toAdd);
 
-  return { added: toAdd.length, removed: toRemove.length, missing };
+  return { addedIds: toAdd, removedIds: toRemove, missing };
 }
 
 // IA group sync.
 //   rank 6 to 10: the IA role and the Discord role matching their exact IA group role.
-//   rank 11 and up: only the Discord role for the highest IA group role under 11 (no IA role).
-//   rank 5 and below: neither role.
+//   rank 11 and up, and rank 5 and below: no roles from this group.
 // Role names shared with the main or mod groups are left alone.
 async function syncIaRoles(guild, member, grantIa, roleName, iaGroupRoleNames, otherGroupRoleNames) {
   await guild.roles.fetch();
@@ -326,7 +371,67 @@ async function syncIaRoles(guild, member, grantIa, roleName, iaGroupRoleNames, o
   if (toRemove.length) await member.roles.remove(toRemove);
   if (toAdd.length) await member.roles.add(toAdd);
 
-  return { added: toAdd.length, removed: toRemove.length, missing };
+  return { addedIds: toAdd, removedIds: toRemove, missing };
+}
+
+// Special Weapons and Tactics group sync.
+//   rank above 5: the Discord role for the group's rank 5 role, and the Discord role for their own role.
+//   rank 5 and below: neither. Roles shared with other groups are left alone.
+async function syncNewGroupRoles(guild, member, rank, ownRoleName, baseRoleName, groupRoleNames, otherGroupRoleNames) {
+  await guild.roles.fetch();
+
+  const otherKeys = new Set([...BRACKET_ROLE_NAMES, ...otherGroupRoleNames].map(cleanRoleName));
+  const groupKeys = new Set(groupRoleNames.map(cleanRoleName).filter(k => !otherKeys.has(k)));
+
+  const idByKey = new Map();
+  const groupIds = new Set();
+  for (const role of guild.roles.cache.values()) {
+    const key = cleanRoleName(role.name);
+    if (!idByKey.has(key)) idByKey.set(key, role.id);
+    if (groupKeys.has(key)) groupIds.add(role.id);
+  }
+
+  const wanted = new Set();
+  const missing = [];
+  if (rank > NEW_GROUP_MIN_EXCLUSIVE) {
+    for (const name of [baseRoleName, ownRoleName]) {
+      if (!name) continue;
+      const id = idByKey.get(cleanRoleName(name));
+      if (id) wanted.add(id);
+      else missing.push(name);
+    }
+  }
+
+  const stickyIds = new Set(await getStickyRoles(member.id));
+  const toRemove = [...groupIds].filter(
+    id => !wanted.has(id) && member.roles.cache.has(id) && !stickyIds.has(id)
+  );
+  const toAdd = [...wanted].filter(id => !member.roles.cache.has(id));
+
+  if (toRemove.length) await member.roles.remove(toRemove);
+  if (toAdd.length) await member.roles.add(toAdd);
+
+  return { addedIds: toAdd, removedIds: toRemove, missing };
+}
+
+// Verified / Unverified roles. verified = true when someone links with /verify.
+async function applyVerifiedRoles(discordId, verified) {
+  try {
+    const guild = GUILD_ID ? await client.guilds.fetch(GUILD_ID) : client.guilds.cache.first();
+    const member = await guild.members.fetch(discordId);
+    const addId = verified ? VERIFIED_ROLE_ID : UNVERIFIED_ROLE_ID;
+    const removeId = verified ? UNVERIFIED_ROLE_ID : VERIFIED_ROLE_ID;
+    await member.roles.add(addId);
+    if (member.roles.cache.has(removeId)) await member.roles.remove(removeId);
+  } catch (err) {
+    console.error('Verified role update failed:', err.message);
+  }
+}
+
+// Nickname style: "ABV|RobloxName". Falls back to the role name if the abbreviation isn't known.
+function mainRankAbv(info) {
+  if (info.rank === 0) return MAIN_RANK_ABV.guest;
+  return MAIN_RANK_ABV[cleanRoleName(info.roleName)] || info.roleName;
 }
 
 async function handleVerify(interaction) {
@@ -387,36 +492,58 @@ async function handleUpdate(interaction) {
     groupRoleNames
   );
 
-  // IA group: ranks 6 to 10 get the IA role and their exact IA role. Ranks 11 and up keep
-  // only the highest IA role under 11.
+  // IA group: ranks 6 to 10 get the IA role and their exact IA role. Rank 11 and up get nothing from this group.
   const iaInfo = await getRankById(link.robloxId, IA_GROUP_ID);
   const iaGroupRoles = await getGroupRoles(IA_GROUP_ID);
   const inIaBand = iaInfo.rank > IA_RANK_MIN_EXCLUSIVE && iaInfo.rank < IA_RANK_MAX_EXCLUSIVE;
-  const capRole = iaGroupRoles
-    .filter(r => r.rank > 0 && r.rank < IA_RANK_MAX_EXCLUSIVE)
-    .sort((a, b) => b.rank - a.rank)[0];
-  let iaRoleName = null;
-  if (inIaBand) iaRoleName = iaInfo.roleName;
-  else if (iaInfo.rank >= IA_RANK_MAX_EXCLUSIVE && capRole) iaRoleName = capRole.name;
   const iaResult = await syncIaRoles(
     guild,
     member,
     inIaBand,
-    iaRoleName,
+    inIaBand ? iaInfo.roleName : null,
     iaGroupRoles.map(r => r.name),
     [...groupRoleNames, ...modGroupRoles.map(r => r.name)]
   );
 
-  let reply =
-    `Synced **${member.user.username}** with **${link.robloxName}**.\n` +
-    `Main group: ${info.roleName} (rank ${info.rank}). Added ${result.added}, removed ${result.removed}, kept ${result.kept} sticky role(s).\n` +
-    `Mod group: ${modInfo.roleName} (rank ${modInfo.rank}). Added ${modResult.added}, removed ${modResult.removed}.\n` +
-    `IA group: ${iaInfo.roleName} (rank ${iaInfo.rank}). Added ${iaResult.added}, removed ${iaResult.removed}.`;
-  const missing = [...result.missing, ...modResult.missing, ...iaResult.missing];
+  // Special Weapons and Tactics group: rank above 5 gets the rank 5 role plus their own role.
+  const newInfo = await getRankById(link.robloxId, NEW_GROUP_ID);
+  const newGroupRoles = await getGroupRoles(NEW_GROUP_ID);
+  const baseRole = newGroupRoles.find(r => r.rank === NEW_GROUP_BASE_RANK);
+  const newResult = await syncNewGroupRoles(
+    guild,
+    member,
+    newInfo.rank,
+    newInfo.rank > 0 ? newInfo.roleName : null,
+    baseRole ? baseRole.name : null,
+    newGroupRoles.map(r => r.name),
+    [...groupRoleNames, ...modGroupRoles.map(r => r.name), ...iaGroupRoles.map(r => r.name)]
+  );
+
+  const addedIds = [...new Set([...result.addedIds, ...modResult.addedIds, ...iaResult.addedIds, ...newResult.addedIds])];
+  const removedIds = [...new Set([...result.removedIds, ...modResult.removedIds, ...iaResult.removedIds, ...newResult.removedIds])];
+  const missing = [...result.missing, ...modResult.missing, ...iaResult.missing, ...newResult.missing];
+
+  const mention = ids => (ids.length ? ids.map(id => `<@&${id}>`).join(' ') : 'None');
+  const embed = new EmbedBuilder()
+    .setTitle(`Roles updated for ${member.user.username}`)
+    .setColor(COLOR_GOOD)
+    .addFields(
+      { name: 'Rank | Username', value: `${mainRankAbv(info)}|${link.robloxName}`, inline: false },
+      { name: 'Roles added', value: mention(addedIds), inline: true },
+      { name: 'Roles taken', value: mention(removedIds), inline: true }
+    )
+    .setTimestamp();
   if (missing.length) {
-    reply += `\nNo Discord role found for: ${missing.join(', ')}`;
+    embed.setFooter({ text: `No Discord role found for: ${missing.join(', ')}` });
   }
-  return interaction.editReply(reply);
+
+  // Mentions inside an embed don't ping, so the role pings go in the message text.
+  const pings = [...new Set([...addedIds, ...removedIds])];
+  return interaction.editReply({
+    content: pings.length ? pings.map(id => `<@&${id}>`).join(' ') : undefined,
+    embeds: [embed],
+    allowedMentions: { roles: pings },
+  });
 }
 
 // ---- Sticky roles (admins only) ----
@@ -677,9 +804,18 @@ client.on('guildMemberAdd', async member => {
         ['Member', member.user.tag],
         ['Account age', `${Math.floor(accountAge / 3_600_000)} hour(s)`],
       ]);
+      return;
     } catch (err) {
       console.error('Anti-raid kick failed:', err.message);
     }
+  }
+
+  // New members get Unverified. Someone who is already linked to a Roblox account gets Verified instead.
+  try {
+    const linked = await getLink(member.id);
+    await member.roles.add(linked ? VERIFIED_ROLE_ID : UNVERIFIED_ROLE_ID);
+  } catch (err) {
+    console.error('Join role failed:', err.message);
   }
 });
 
@@ -764,11 +900,13 @@ client.on('interactionCreate', async interaction => {
       }
       const oldName = existing.robloxName;
       await deleteLink(discordId);
+      await applyVerifiedRoles(discordId, false);
       return interaction.reply({ content: `Unlinked **${oldName}**. Run /verify to link an account again.`, flags: 64 });
     }
 
     if (name === 'update') {
-      await interaction.deferReply({ flags: 64 });
+      // Public reply, so the role pings in the embed notify people. Ephemeral messages never ping.
+      await interaction.deferReply();
       try {
         return await handleUpdate(interaction);
       } catch (err) {
@@ -889,6 +1027,7 @@ async function handleCallback(req, res) {
   try {
     const { robloxId, robloxName } = await exchangeCodeForRobloxUser(code);
     await setLink(discordId, robloxId, robloxName);
+    await applyVerifiedRoles(discordId, true);
 
     try {
       const user = await client.users.fetch(discordId);
