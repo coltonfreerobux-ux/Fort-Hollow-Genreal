@@ -142,14 +142,14 @@ const COLOR_MOD = 0x3498db;
 const COLOR_WARN = 0xf1c40f;
 
 // Roles a Roblox rank earns, on top of the exact-rank role.
-//   10 to 17   -> Military Personal
+//   11 to 17   -> Military Personal
 //   18 to 20   -> Military Personal + Military Highranks
 //   21 to 24   -> Military Personal + Division Lead
 //   25 to 29   -> Military Personal + Military Headquarters
 //   30 and up  -> Military Personal + Leadership
-// Only one of the four bracket roles is ever assigned (the highest one reached).
+// Rank 10 and below get no bracket roles. Only one of the four bracket roles is ever assigned (the highest one reached).
 function bracketRoleNamesFor(rank) {
-  if (rank < 10) return [];
+  if (rank <= 10) return [];
   const names = [PERSONAL_ROLE];
   if (rank >= 30) names.push(LEADERSHIP_ROLE);
   else if (rank >= 25) names.push(HQ_ROLE);
@@ -468,6 +468,8 @@ async function handleUpdate(interaction) {
 
   const guild = interaction.guild;
   const member = await guild.members.fetch(targetUser.id);
+  // Verified members always get the Verified role (and lose Unverified) when /update runs.
+  await applyVerifiedRoles(targetUser.id, true);
   const info = await getRankById(link.robloxId);
   const groupRoles = await getGroupRoles();
   const groupRoleNames = groupRoles.map(r => r.name);
@@ -537,10 +539,9 @@ async function handleUpdate(interaction) {
     embed.setFooter({ text: `No Discord role found for: ${missing.join(', ')}` });
   }
 
-  // Mentions inside an embed don't ping, so the role pings go in the message text.
+  // Role mentions are only in the embed fields. allowedMentions lets those mentions through.
   const pings = [...new Set([...addedIds, ...removedIds])];
   return interaction.editReply({
-    content: pings.length ? pings.map(id => `<@&${id}>`).join(' ') : undefined,
     embeds: [embed],
     allowedMentions: { roles: pings },
   });
