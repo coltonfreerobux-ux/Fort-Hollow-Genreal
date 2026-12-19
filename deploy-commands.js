@@ -38,6 +38,19 @@ const commands = [
         .setRequired(false)
     )
     .toJSON(),
+  new SlashCommandBuilder()
+    .setName('activity-log')
+    .setDescription('Log what a Roblox user did and how long they were online')
+    .addStringOption(option =>
+      option.setName('roblox_user').setDescription('Roblox username').setRequired(true).setMaxLength(20)
+    )
+    .addStringOption(option =>
+      option.setName('activity').setDescription('What they did').setRequired(true).setMaxLength(300)
+    )
+    .addStringOption(option =>
+      option.setName('time_online').setDescription('Time online, hh:mm (example 01:30)').setRequired(true).setMaxLength(5)
+    )
+    .toJSON(),
 ];
 
 const rest = new REST().setToken(TOKEN);

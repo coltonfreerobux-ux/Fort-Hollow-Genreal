@@ -58,6 +58,16 @@ async function loadLinks() {
         roblox_id   BIGINT NOT NULL,
         roblox_name TEXT NOT NULL
       )`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS activity_logs (
+        id            BIGSERIAL PRIMARY KEY,
+        roblox_name   TEXT NOT NULL,
+        activity      TEXT NOT NULL,
+        minutes       INTEGER NOT NULL,
+        logged_by_id  TEXT NOT NULL,
+        logged_by     TEXT NOT NULL,
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`);
     const { rows } = await pool.query('SELECT discord_id, roblox_id, roblox_name FROM links');
     return Object.fromEntries(
       rows.map(r => [r.discord_id, { robloxId: Number(r.roblox_id), robloxName: r.roblox_name }])
@@ -222,6 +232,77 @@ async function handleVerify(interaction) {
   });
 }
 
+// ---- Activity log ----
+// Activity goes to Postgres when DATABASE_URL/NEON is set, and to activity.json otherwise.
+const ACTIVITY_FILE = path.join(path.dirname(LINKS_FILE), 'activity.json');
+
+async function saveActivity(entry) {
+  if (pool) {
+    await pool.query(
+      `INSERT INTO activity_logs (roblox_name, activity, minutes, logged_by_id, logged_by)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [entry.robloxName, entry.activity, entry.minutes, entry.loggedById, entry.loggedBy]
+    );
+    return;
+  }
+  let list = [];
+  try {
+    list = JSON.parse(fs.readFileSync(ACTIVITY_FILE, 'utf8'));
+  } catch {}
+  list.push({ ...entry, createdAt: new Date().toISOString() });
+  fs.writeFileSync(ACTIVITY_FILE, JSON.stringify(list, null, 2));
+}
+
+async function logActivity(robloxName, activity, time, by) {
+  try {
+    const channel = await client.channels.fetch(LOG_CHANNEL_ID);
+    const embed = new EmbedBuilder()
+      .setTitle('Activity log')
+      .setColor(0x3498db)
+      .addFields(
+        { name: 'Roblox user', value: robloxName, inline: true },
+        { name: 'Time online', value: time, inline: true },
+        { name: 'By', value: by, inline: true },
+        { name: 'Activity', value: activity }
+      )
+      .setTimestamp();
+    await channel.send({ embeds: [embed] });
+  } catch (err) {
+    console.error('Failed to write activity to log channel:', err);
+  }
+}
+
+// Members can log their own linked Roblox account. HQ or Leadership can log for anyone.
+async function handleActivityLog(interaction) {
+  const robloxUser = interaction.options.getString('roblox_user').trim();
+  const activity = interaction.options.getString('activity').trim();
+  const time = interaction.options.getString('time_online').trim();
+
+  const match = time.match(/^(\d{2}):([0-5]\d)$/);
+  if (!match) {
+    return interaction.editReply('Time online must be in hh:mm format, for example 01:30.');
+  }
+  const minutes = Number(match[1]) * 60 + Number(match[2]);
+
+  const own = links[interaction.user.id];
+  const isOwn = own && own.robloxName.toLowerCase() === robloxUser.toLowerCase();
+  if (!isOwn && !isAdmin(interaction.member)) {
+    return interaction.editReply(
+      'You can only log activity for your own linked Roblox account. HQ or Leadership can log for anyone.'
+    );
+  }
+
+  await saveActivity({
+    robloxName: robloxUser,
+    activity,
+    minutes,
+    loggedById: interaction.user.id,
+    loggedBy: interaction.user.tag,
+  });
+  await logActivity(robloxUser, activity, time, interaction.user.tag);
+  return interaction.editReply(`Logged **${robloxUser}**: ${activity} (${time} online).`);
+}
+
 async function handleUpdate(interaction) {
   const targetUser = interaction.options.getUser('member') || interaction.user;
   const link = links[targetUser.id];
@@ -277,6 +358,16 @@ client.on('interactionCreate', async interaction => {
       return interaction.showModal(
         buildRankModal(isPromote ? 'promo_modal' : 'demote_modal', isPromote ? 'Promote Roblox User' : 'Demote Roblox User')
       );
+    }
+
+    if (interaction.commandName === 'activity-log') {
+      await interaction.deferReply({ flags: 64 });
+      try {
+        return await handleActivityLog(interaction);
+      } catch (err) {
+        console.error('Activity log failed:', err);
+        return interaction.editReply(`Could not save the log: ${err.message}`);
+      }
     }
 
     if (interaction.commandName === 'verify') {
