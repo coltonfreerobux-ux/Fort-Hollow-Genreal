@@ -51,6 +51,9 @@ const {
   addWarning,
   getWarnings,
   addActivity,
+  setActivityMessage,
+  setActivityStatus,
+  getActivity,
 } = require('./db');
 const { commands } = require('./commands');
 
@@ -567,44 +570,157 @@ async function handleUpdate(interaction) {
 }
 
 // ---- Activity log ----
-// Members can log their own linked Roblox account. Military Headquarters and Leadership can log for anyone.
+// Grey = unchecked, green = approved, red = denied.
+const ACTIVITY_COLORS = { unchecked: 0x95a5a6, approved: 0x2ecc71, denied: 0xe74c3c };
+const activityRetries = new Map(); // retry key -> { robloxUser, activity, time, expires }
+const RETRY_TTL_MS = 15 * 60_000;
+
+// Members can log their own linked account. Military Headquarters and Leadership can log for anyone.
 function canLogForOthers(member) {
   return member.roles.cache.some(r => ['military headquarters', 'leadership'].includes(cleanRoleName(r.name)));
 }
 
-async function handleActivityLog(interaction) {
-  const robloxUser = interaction.options.getString('roblox_user').trim();
-  const activity = interaction.options.getString('activity').trim();
-  const time = interaction.options.getString('time_online').trim();
+function formatMinutes(total) {
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function buildActivityEmbed(row) {
+  const status = row.status || 'unchecked';
+  const statusText = status === 'unchecked' ? 'UNCHECKED' : `${status.toUpperCase()} by ${row.reviewedBy}`;
+  return new EmbedBuilder()
+    .setTitle('Activity log')
+    .setColor(ACTIVITY_COLORS[status])
+    .addFields(
+      { name: 'User', value: row.robloxName },
+      { name: 'Activity', value: row.activity },
+      { name: 'Time', value: formatMinutes(row.minutes) },
+      { name: 'Logged by', value: row.loggedBy, inline: true },
+      { name: 'Status', value: statusText, inline: true }
+    )
+    .setFooter({ text: `Log #${row.id}` })
+    .setTimestamp(new Date(row.createdAt || Date.now()));
+}
+
+function buildActivityModal(prefill = {}) {
+  const user = new TextInputBuilder()
+    .setCustomId('username').setLabel('Username').setStyle(TextInputStyle.Short)
+    .setMinLength(3).setMaxLength(20).setRequired(true).setPlaceholder('Example: Builderman');
+  const activity = new TextInputBuilder()
+    .setCustomId('activity').setLabel('Activity (what they did)').setStyle(TextInputStyle.Paragraph)
+    .setMaxLength(300).setRequired(true);
+  const time = new TextInputBuilder()
+    .setCustomId('time').setLabel('Time online (HH:MM)').setStyle(TextInputStyle.Short)
+    .setMinLength(5).setMaxLength(5).setRequired(true).setPlaceholder('HH:MM');
+  if (prefill.robloxUser) user.setValue(prefill.robloxUser);
+  if (prefill.activity) activity.setValue(prefill.activity);
+  if (prefill.time) time.setValue(prefill.time);
+
+  return new ModalBuilder()
+    .setCustomId('activity_modal')
+    .setTitle('Activity log')
+    .addComponents(
+      new ActionRowBuilder().addComponents(user),
+      new ActionRowBuilder().addComponents(activity),
+      new ActionRowBuilder().addComponents(time)
+    );
+}
+
+// Form submit: check the time, check ownership, save, and post a grey log embed.
+async function handleActivitySubmit(interaction) {
+  const robloxUser = interaction.fields.getTextInputValue('username').trim();
+  const activity = interaction.fields.getTextInputValue('activity').trim();
+  const time = interaction.fields.getTextInputValue('time').trim();
 
   const match = time.match(/^(\d{2}):([0-5]\d)$/);
   if (!match) {
-    return interaction.editReply('Time online must be in hh:mm format, for example 01:30.');
+    // Discord can't check a field before submit, so reject and offer a button that reopens the form filled in.
+    const key = crypto.randomBytes(6).toString('hex');
+    activityRetries.set(key, { robloxUser, activity, time, expires: Date.now() + RETRY_TTL_MS });
+    const button = new ButtonBuilder()
+      .setCustomId(`activity_retry:${key}`)
+      .setLabel('Fix time and resubmit')
+      .setStyle(ButtonStyle.Primary);
+    return interaction.reply({
+      content: 'Time must be in HH:MM format, for example 01:30. Your other entries are kept.',
+      components: [new ActionRowBuilder().addComponents(button)],
+      flags: 64,
+    });
   }
-  const minutes = Number(match[1]) * 60 + Number(match[2]);
 
-  const own = await getLink(interaction.user.id);
-  const isOwn = own && own.robloxName.toLowerCase() === robloxUser.toLowerCase();
-  if (!isOwn && !canLogForOthers(interaction.member)) {
-    return interaction.editReply(
-      'You can only log activity for your own linked Roblox account. Military Headquarters and Leadership can log for anyone.'
-    );
+  await interaction.deferReply({ flags: 64 });
+  try {
+    const own = await getLink(interaction.user.id);
+    const isOwn = own && own.robloxName.toLowerCase() === robloxUser.toLowerCase();
+    if (!isOwn && !canLogForOthers(interaction.member)) {
+      return interaction.editReply(
+        'You can only log activity for your own linked Roblox account. Military Headquarters and Leadership can log for anyone.'
+      );
+    }
+
+    const minutes = Number(match[1]) * 60 + Number(match[2]);
+    const id = await addActivity({
+      robloxName: robloxUser,
+      activity,
+      minutes,
+      loggedById: interaction.user.id,
+      loggedBy: interaction.user.tag,
+    });
+
+    const channel = await client.channels.fetch(LOG_CHANNEL_ID);
+    const msg = await channel.send({
+      embeds: [buildActivityEmbed({
+        id, robloxName: robloxUser, activity, minutes,
+        loggedBy: interaction.user.tag, status: 'unchecked', createdAt: new Date(),
+      })],
+    });
+    await setActivityMessage(id, msg.id);
+    return interaction.editReply(`Logged #${id} for **${robloxUser}** (${formatMinutes(minutes)} online).`);
+  } catch (err) {
+    console.error('Activity log failed:', err);
+    return interaction.editReply(`Could not save the log: ${err.message}`);
+  }
+}
+
+// "Fix time and resubmit" button: reopen the form with the earlier entries filled in.
+async function handleActivityRetry(interaction) {
+  const key = interaction.customId.slice('activity_retry:'.length);
+  const entry = activityRetries.get(key);
+  activityRetries.delete(key);
+  if (!entry || entry.expires < Date.now()) {
+    return interaction.reply({ content: 'That form expired. Run /activity-log again.', flags: 64 });
+  }
+  return interaction.showModal(buildActivityModal(entry));
+}
+
+// /approve and /deny: admin team only. Updates the record and recolors the log embed.
+async function handleActivityReview(interaction, status) {
+  if (!isAdmin(interaction.member)) {
+    return interaction.reply({ content: 'Only the admin team can approve or deny logs.', flags: 64 });
+  }
+  const id = interaction.options.getInteger('log_id');
+  const row = await getActivity(id);
+  if (!row) {
+    return interaction.reply({ content: `No log #${id}.`, flags: 64 });
   }
 
-  await addActivity({
-    robloxName: robloxUser,
-    activity,
-    minutes,
-    loggedById: interaction.user.id,
-    loggedBy: interaction.user.tag,
-  });
-  await logEmbed('Activity log', COLOR_MOD, [
-    { name: 'Roblox user', value: robloxUser, inline: true },
-    { name: 'Time online', value: time, inline: true },
-    { name: 'By', value: interaction.user.tag, inline: true },
-    { name: 'Activity', value: activity },
-  ]);
-  return interaction.editReply(`Logged **${robloxUser}**: ${activity} (${time} online).`);
+  await interaction.deferReply({ flags: 64 });
+  await setActivityStatus(id, status, interaction.user.tag);
+
+  let embedUpdated = false;
+  if (row.logMessageId) {
+    try {
+      const channel = await client.channels.fetch(LOG_CHANNEL_ID);
+      const msg = await channel.messages.fetch(row.logMessageId);
+      await msg.edit({ embeds: [buildActivityEmbed({ ...row, status, reviewedBy: interaction.user.tag })] });
+      embedUpdated = true;
+    } catch (err) {
+      console.error('Could not update log message:', err.message);
+    }
+  }
+  const note = embedUpdated ? '' : ' The log message could not be found, so only the record changed.';
+  return interaction.editReply(`Marked log #${id} ${status}.${note}`);
 }
 
 // ---- Sticky roles (admins only) ----
@@ -918,19 +1034,23 @@ client.on('messageCreate', async message => {
 // ---- Interactions ----
 
 client.on('interactionCreate', async interaction => {
+  // ---- Form and button interactions for /activity-log ----
+  if (interaction.isModalSubmit() && interaction.customId === 'activity_modal') {
+    return handleActivitySubmit(interaction);
+  }
+  if (interaction.isButton() && interaction.customId.startsWith('activity_retry:')) {
+    return handleActivityRetry(interaction);
+  }
+
   // ---- Slash commands ----
   if (interaction.isChatInputCommand()) {
     const name = interaction.commandName;
 
     if (name === 'activity-log') {
-      await interaction.deferReply({ flags: 64 });
-      try {
-        return await handleActivityLog(interaction);
-      } catch (err) {
-        console.error('Activity log failed:', err);
-        return interaction.editReply(`Could not save the log: ${err.message}`);
-      }
+      return interaction.showModal(buildActivityModal());
     }
+    if (name === 'approve') return handleActivityReview(interaction, 'approved');
+    if (name === 'deny') return handleActivityReview(interaction, 'denied');
 
     if (name === 'promo' || name === 'demote') {
       // Only Military Headquarters and Leadership can promote or demote.

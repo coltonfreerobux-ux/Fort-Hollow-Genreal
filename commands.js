@@ -148,12 +148,19 @@ const commands = [
     .toJSON(),
   new SlashCommandBuilder()
     .setName('activity-log')
-    .setDescription('Log what a Roblox user did and how long they were online')
-    .addStringOption(o => o.setName('roblox_user').setDescription('Roblox username').setRequired(true).setMaxLength(20))
-    .addStringOption(o => o.setName('activity').setDescription('What they did').setRequired(true).setMaxLength(300))
-    .addStringOption(o =>
-      o.setName('time_online').setDescription('Time online, hh:mm (example 01:30)').setRequired(true).setMaxLength(5)
-    )
+    .setDescription('Open a form to log what a Roblox user did and how long they were online')
+    .toJSON(),
+
+  new SlashCommandBuilder()
+    .setName('approve')
+    .setDescription('Mark an activity log as approved (admins only)')
+    .addIntegerOption(o => o.setName('log_id').setDescription('Log number from the log embed').setRequired(true).setMinValue(1))
+    .toJSON(),
+
+  new SlashCommandBuilder()
+    .setName('deny')
+    .setDescription('Mark an activity log as denied (admins only)')
+    .addIntegerOption(o => o.setName('log_id').setDescription('Log number from the log embed').setRequired(true).setMinValue(1))
     .toJSON(),
 ];
 

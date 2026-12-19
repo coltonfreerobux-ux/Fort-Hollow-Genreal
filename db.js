@@ -44,6 +44,9 @@ async function init() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  await pool.query(`ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'unchecked'`);
+  await pool.query(`ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS reviewed_by TEXT`);
+  await pool.query(`ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS log_message_id TEXT`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS warnings (
       id SERIAL PRIMARY KEY,
@@ -126,16 +129,49 @@ async function getWarnings(discordId, limit = 10) {
 // ---- Activity log ----
 
 async function addActivity(entry) {
-  await pool.query(
+  const result = await pool.query(
     `INSERT INTO activity_logs (roblox_name, activity, minutes, logged_by_id, logged_by)
-     VALUES ($1, $2, $3, $4, $5)`,
+     VALUES ($1, $2, $3, $4, $5) RETURNING id`,
     [entry.robloxName, entry.activity, entry.minutes, entry.loggedById, entry.loggedBy]
   );
+  return Number(result.rows[0].id);
+}
+
+async function setActivityMessage(id, messageId) {
+  await pool.query('UPDATE activity_logs SET log_message_id = $2 WHERE id = $1', [id, messageId]);
+}
+
+async function setActivityStatus(id, status, reviewedBy) {
+  await pool.query('UPDATE activity_logs SET status = $2, reviewed_by = $3 WHERE id = $1', [id, status, reviewedBy]);
+}
+
+async function getActivity(id) {
+  const result = await pool.query(
+    `SELECT id, roblox_name, activity, minutes, logged_by, status, reviewed_by, log_message_id, created_at
+     FROM activity_logs WHERE id = $1`,
+    [id]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    robloxName: row.roblox_name,
+    activity: row.activity,
+    minutes: row.minutes,
+    loggedBy: row.logged_by,
+    status: row.status,
+    reviewedBy: row.reviewed_by,
+    logMessageId: row.log_message_id,
+    createdAt: row.created_at,
+  };
 }
 
 module.exports = {
   init,
   addActivity,
+  setActivityMessage,
+  setActivityStatus,
+  getActivity,
   getLink,
   setLink,
   deleteLink,
