@@ -1358,13 +1358,13 @@ async function handleTrainingConclude(req, res) {
 
   const lines = results.map(r => `${r.name}: ${r.ok ? 'promoted' : 'not promoted'} (${r.message})`);
   await logEmbed('Training concluded', COLOR_WARN, [
-    { name: 'Training name', value: clip(data.trainingName), inline: true },
-    { name: 'Type', value: clip(data.trainingType), inline: true },
-    { name: 'Training ID', value: clip(data.trainingId), inline: true },
-    { name: 'Instructor', value: clip(data.instructor), inline: true },
-    { name: 'Time started', value: clip(data.startedAt), inline: true },
-    { name: 'Time concluded', value: clip(data.concludedAt), inline: true },
-    { name: 'Trainees', value: (lines.join('\n') || 'None').slice(0, 1000) },
+    ['Training name', clip(data.trainingName)],
+    ['Type', clip(data.trainingType)],
+    ['Training ID', clip(data.trainingId)],
+    ['Instructor', clip(data.instructor)],
+    ['Time started', clip(data.startedAt)],
+    ['Time concluded', clip(data.concludedAt)],
+    ['Trainees', (lines.join('\n') || 'None').slice(0, 1000)],
   ]);
 
   return sendJson(200, { ok: true, results });
