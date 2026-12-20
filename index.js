@@ -1281,6 +1281,95 @@ async function handleTrainingClaim(req, res) {
   }
 }
 
+// ---- Training conclude: promote each trainee one rank and log the training ----
+// Called by the Roblox game when an instructor concludes a training. Protected by TRAINING_SECRET.
+async function promoteOneRank(userId) {
+  const current = await getRankById(userId, MAIN_GROUP_ID);
+  if (!current || current.rank === 0) {
+    return { ok: false, message: 'not in the Military group' };
+  }
+  const roles = await getGroupRoles(MAIN_GROUP_ID);
+  const next = roles
+    .filter(r => r.rank > 0)
+    .sort((a, b) => a.rank - b.rank)
+    .find(r => r.rank > current.rank);
+  if (!next) {
+    return { ok: false, message: `already at the top rank (${current.roleName})` };
+  }
+  const result = await setRankNumber(userId, next.rank, MAIN_GROUP_ID);
+  return result.ok
+    ? { ok: true, message: `${current.roleName} -> ${next.name}` }
+    : { ok: false, message: result.message };
+}
+
+async function handleTrainingConclude(req, res) {
+  const sendJson = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  if (req.method !== 'POST') return sendJson(405, { ok: false, message: 'POST only' });
+
+  const expected = process.env.TRAINING_SECRET || '';
+  if (!expected) return sendJson(503, { ok: false, message: 'TRAINING_SECRET is not set on the bot' });
+
+  const given = Buffer.from(String(req.headers['x-training-secret'] || ''));
+  const want = Buffer.from(expected);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+    return sendJson(401, { ok: false, message: 'Bad secret' });
+  }
+
+  let raw = '';
+  for await (const chunk of req) {
+    raw += chunk;
+    if (raw.length > 20000) return sendJson(413, { ok: false, message: 'Body too large' });
+  }
+
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return sendJson(400, { ok: false, message: 'Body must be JSON' });
+  }
+  if (!Array.isArray(data.trainees)) {
+    return sendJson(400, { ok: false, message: 'trainees must be a list' });
+  }
+
+  const clip = (v, n = 100) => String(v ?? '').slice(0, n) || '-';
+  const seen = new Set();
+  const results = [];
+  for (const t of data.trainees.slice(0, 50)) {
+    const name = clip(t && t.name, 40);
+    const userId = Number(t && t.userId);
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      results.push({ name, ok: false, message: 'bad user ID' });
+      continue;
+    }
+    if (seen.has(userId)) continue;
+    seen.add(userId);
+    try {
+      const r = await promoteOneRank(userId);
+      results.push({ name, ok: r.ok, message: r.message });
+    } catch (err) {
+      console.error('Training promotion failed:', err);
+      results.push({ name, ok: false, message: 'rank change failed' });
+    }
+  }
+
+  const lines = results.map(r => `${r.name}: ${r.ok ? 'promoted' : 'not promoted'} (${r.message})`);
+  await logEmbed('Training concluded', COLOR_WARN, [
+    { name: 'Training name', value: clip(data.trainingName), inline: true },
+    { name: 'Type', value: clip(data.trainingType), inline: true },
+    { name: 'Training ID', value: clip(data.trainingId), inline: true },
+    { name: 'Instructor', value: clip(data.instructor), inline: true },
+    { name: 'Time started', value: clip(data.startedAt), inline: true },
+    { name: 'Time concluded', value: clip(data.concludedAt), inline: true },
+    { name: 'Trainees', value: (lines.join('\n') || 'None').slice(0, 1000) },
+  ]);
+
+  return sendJson(200, { ok: true, results });
+}
+
 initDb()
   .then(() => console.log('Database ready'))
   .catch(err => {
@@ -1471,6 +1560,9 @@ http
     }
     if (req.url.split('?')[0] === '/training/claim') {
       return handleTrainingClaim(req, res);
+    }
+    if (req.url.split('?')[0] === '/training/conclude') {
+      return handleTrainingConclude(req, res);
     }
     // Roblox sends the login back to the root URL with ?code=...&state=...
     const isCallback =
