@@ -134,7 +134,7 @@ const SPAM_LIMIT = 6; // this many messages inside the window counts as spam
 const SPAM_TIMEOUT_MS = 10 * 60_000;
 
 // Discord role names used for the rank brackets. Matched after removing the emoji prefix.
-const PERSONAL_ROLE = 'Military Personal'; // rank 10
+const PERSONAL_ROLE = 'Military Personal'; // rank 6 and up
 const HIGHRANKS_ROLE = 'Military Highranks'; // rank 18
 const DIVISION_LEAD_ROLE = 'Division Lead'; // rank 21
 const HQ_ROLE = 'Military Headquarters'; // rank 25
@@ -147,14 +147,14 @@ const COLOR_MOD = 0x3498db;
 const COLOR_WARN = 0xf1c40f;
 
 // Roles a Roblox rank earns, on top of the exact-rank role.
-//   11 to 17   -> Military Personal
+//   6 to 17    -> Military Personal
 //   18 to 20   -> Military Personal + Military Highranks
 //   21 to 24   -> Military Personal + Division Lead
 //   25 to 29   -> Military Personal + Military Headquarters
 //   30 and up  -> Military Personal + Leadership
-// Rank 10 and below get no bracket roles. Only one of the four bracket roles is ever assigned (the highest one reached).
+// Rank 5 and below get no bracket roles. Only one of the four bracket roles is ever assigned (the highest one reached).
 function bracketRoleNamesFor(rank) {
-  if (rank <= 10) return [];
+  if (rank <= 5) return [];
   const names = [PERSONAL_ROLE];
   if (rank >= 30) names.push(LEADERSHIP_ROLE);
   else if (rank >= 25) names.push(HQ_ROLE);
