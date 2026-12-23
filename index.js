@@ -1091,6 +1091,117 @@ async function handleTrainingClaim(req, res) {
   }
 }
 
+// ---- Training events and tryouts, sent by the Roblox game when HQ presses Conclude ----
+// Events: only attendees who enrolled are promoted, up to EVENT_PROMOTE_RANK (setRankNumber never demotes anyone).
+// Tryouts: nobody is promoted. Results are logged only.
+const EVENT_PROMOTE_RANK = 11;
+
+function listLines(items, emptyText) {
+  if (!items.length) return emptyText;
+  return clipText(
+    items.map(i => `• ${i.name} (${i.userId})${i.note ? ` — ${i.note}` : ''}`).join('\n'),
+    1000
+  );
+}
+
+async function handleTrainingConclude(req, res) {
+  const sendJson = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  if (req.method !== 'POST') return sendJson(405, { ok: false, message: 'POST only' });
+
+  const expected = process.env.TRAINING_SECRET || '';
+  if (!expected) return sendJson(503, { ok: false, message: 'TRAINING_SECRET is not set on the bot' });
+
+  const given = Buffer.from(String(req.headers['x-training-secret'] || ''));
+  const want = Buffer.from(expected);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+    return sendJson(401, { ok: false, message: 'Bad secret' });
+  }
+
+  let raw = '';
+  for await (const chunk of req) {
+    raw += chunk;
+    if (raw.length > 20000) return sendJson(413, { ok: false, message: 'Body too large' });
+  }
+
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return sendJson(400, { ok: false, message: 'Body must be JSON' });
+  }
+
+  const isEvent = data.trainingType === 'Event';
+  const attendees = Array.isArray(data.attendees) ? data.attendees.slice(0, 100) : [];
+  const promoted = [];
+  const notPromoted = [];
+  const failed = [];
+
+  for (const a of attendees) {
+    if (!a || typeof a !== 'object') continue;
+    const userId = Number(a.userId);
+    if (!Number.isSafeInteger(userId) || userId <= 0) continue;
+    const name = clipText(a.name, 40);
+
+    if (!isEvent) {
+      notPromoted.push({ userId, name, note: a.result ? `tryout: ${clipText(a.result, 10)}` : 'tryout, no result' });
+      continue;
+    }
+    if (a.enrolled !== true) {
+      notPromoted.push({ userId, name, note: 'attended, not enrolled' });
+      continue;
+    }
+    try {
+      const result = await setRankNumber(userId, EVENT_PROMOTE_RANK, MAIN_GROUP_ID);
+      if (result.ok) {
+        promoted.push({ userId, name, note: result.newRole });
+      } else {
+        notPromoted.push({ userId, name, note: result.message });
+      }
+    } catch (err) {
+      console.error(`Event promotion failed for ${userId}:`, err);
+      failed.push({ userId, name, note: err.message });
+    }
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle(`${isEvent ? 'Event' : 'Tryout'} concluded: ${clipText(data.trainingName, 100)}`)
+    .setColor(isEvent ? COLOR_GOOD : COLOR_MOD)
+    .addFields(
+      { name: 'Host', value: clipText(data.instructor, 50), inline: true },
+      { name: 'Training ID', value: clipText(data.trainingId, 20), inline: true },
+      { name: 'Time', value: clipText(`${data.startedAt || '-'} to ${data.concludedAt || '-'}`, 100), inline: true },
+      isEvent
+        ? { name: `Promoted to rank ${EVENT_PROMOTE_RANK}`, value: listLines(promoted, 'Nobody was promoted'), inline: false }
+        : { name: 'Promotions', value: 'None (tryout)', inline: false },
+      { name: isEvent ? 'Attended, not promoted' : 'Results', value: listLines(notPromoted, 'None'), inline: false }
+    )
+    .setTimestamp();
+  if (failed.length) {
+    embed.addFields({ name: 'Errors', value: listLines(failed, 'None'), inline: false });
+  }
+
+  let logged = true;
+  try {
+    const channel = await client.channels.fetch(LOG_CHANNEL_ID);
+    await channel.send({ embeds: [embed] });
+  } catch (err) {
+    logged = false;
+    console.error('Training log post failed:', err);
+  }
+
+  console.log(`Training conclude ${data.trainingId} (${data.trainingType}): ${promoted.length} promoted`);
+  return sendJson(200, {
+    ok: true,
+    logged,
+    promoted: promoted.length,
+    message: `Logged. ${promoted.length} promoted.`,
+  });
+}
+
 // ---- Admin command log from the XM admin server in Roblox ----
 // Roblox sends one JSON object per command. The bot posts an embed to LOG_CHANNEL_ID (the same channel as the other logs).
 // Protected by the XMSECRET header.
@@ -1183,6 +1294,9 @@ http
     }
     if (req.url.split('?')[0] === '/xm/log') {
       return handleXmLog(req, res);
+    }
+    if (req.url.split('?')[0] === '/training/conclude') {
+      return handleTrainingConclude(req, res);
     }
     // Roblox sends the login back to the root URL with ?code=...&state=...
     const isCallback =
