@@ -18,7 +18,6 @@ const http = require('http');
 const crypto = require('crypto');
 const {
   Client,
-  ChannelType,
   GatewayIntentBits,
   ModalBuilder,
   TextInputBuilder,
@@ -50,10 +49,6 @@ const {
   removeSticky,
   addWarning,
   getWarnings,
-  addActivity,
-  setActivityMessage,
-  setActivityStatus,
-  getActivity,
 } = require('./db');
 const { commands } = require('./commands');
 
@@ -134,7 +129,7 @@ const SPAM_LIMIT = 6; // this many messages inside the window counts as spam
 const SPAM_TIMEOUT_MS = 10 * 60_000;
 
 // Discord role names used for the rank brackets. Matched after removing the emoji prefix.
-const PERSONAL_ROLE = 'Military Personal'; // rank 6 and up
+const PERSONAL_ROLE = 'Military Personal'; // rank 10
 const HIGHRANKS_ROLE = 'Military Highranks'; // rank 18
 const DIVISION_LEAD_ROLE = 'Division Lead'; // rank 21
 const HQ_ROLE = 'Military Headquarters'; // rank 25
@@ -147,14 +142,14 @@ const COLOR_MOD = 0x3498db;
 const COLOR_WARN = 0xf1c40f;
 
 // Roles a Roblox rank earns, on top of the exact-rank role.
-//   6 to 17    -> Military Personal
+//   11 to 17   -> Military Personal
 //   18 to 20   -> Military Personal + Military Highranks
 //   21 to 24   -> Military Personal + Division Lead
 //   25 to 29   -> Military Personal + Military Headquarters
 //   30 and up  -> Military Personal + Leadership
-// Rank 5 and below get no bracket roles. Only one of the four bracket roles is ever assigned (the highest one reached).
+// Rank 10 and below get no bracket roles. Only one of the four bracket roles is ever assigned (the highest one reached).
 function bracketRoleNamesFor(rank) {
-  if (rank <= 5) return [];
+  if (rank <= 10) return [];
   const names = [PERSONAL_ROLE];
   if (rank >= 30) names.push(LEADERSHIP_ROLE);
   else if (rank >= 25) names.push(HQ_ROLE);
@@ -461,12 +456,20 @@ async function handleVerify(interaction) {
   });
 }
 
-// Syncs every role group for one verified member. Used by /update and the web panel.
-async function syncMemberById(guild, discordId) {
-  const link = await getLink(discordId);
-  const member = await guild.members.fetch(discordId);
+async function handleUpdate(interaction) {
+  const targetUser = interaction.options.getUser('member') || interaction.user;
+  const link = await getLink(targetUser.id);
+
+  if (!link) {
+    return interaction.editReply(
+      `${targetUser.username} isn't verified yet. They need to run /verify first.`
+    );
+  }
+
+  const guild = interaction.guild;
+  const member = await guild.members.fetch(targetUser.id);
   // Verified members always get the Verified role (and lose Unverified) when /update runs.
-  await applyVerifiedRoles(discordId, true);
+  await applyVerifiedRoles(targetUser.id, true);
   const info = await getRankById(link.robloxId);
   const groupRoles = await getGroupRoles();
   const groupRoleNames = groupRoles.map(r => r.name);
@@ -522,205 +525,26 @@ async function syncMemberById(guild, discordId) {
   const removedIds = [...new Set([...result.removedIds, ...modResult.removedIds, ...iaResult.removedIds, ...newResult.removedIds])];
   const missing = [...result.missing, ...modResult.missing, ...iaResult.missing, ...newResult.missing];
 
-  return {
-    username: member.user.username,
-    robloxName: link.robloxName,
-    rankAbv: mainRankAbv(info),
-    roleName: info.roleName,
-    rank: info.rank,
-    added: addedIds.length,
-    removed: removedIds.length,
-    addedIds,
-    removedIds,
-    missing,
-  };
-}
-
-async function handleUpdate(interaction) {
-  const targetUser = interaction.options.getUser('member') || interaction.user;
-  const link = await getLink(targetUser.id);
-
-  if (!link) {
-    return interaction.editReply(
-      `${targetUser.username} isn't verified yet. They need to run /verify first.`
-    );
-  }
-
-  const r = await syncMemberById(interaction.guild, targetUser.id);
   const mention = ids => (ids.length ? ids.map(id => `<@&${id}>`).join(' ') : 'None');
   const embed = new EmbedBuilder()
-    .setTitle(`Roles updated for ${r.username}`)
+    .setTitle(`Roles updated for ${member.user.username}`)
     .setColor(COLOR_GOOD)
     .addFields(
-      { name: 'Rank | Username', value: `${r.rankAbv}|${r.robloxName}`, inline: false },
-      { name: 'Roles added', value: mention(r.addedIds), inline: true },
-      { name: 'Roles taken', value: mention(r.removedIds), inline: true }
+      { name: 'Rank | Username', value: `${mainRankAbv(info)}|${link.robloxName}`, inline: false },
+      { name: 'Roles added', value: mention(addedIds), inline: true },
+      { name: 'Roles taken', value: mention(removedIds), inline: true }
     )
     .setTimestamp();
-  if (r.missing.length) {
-    embed.setFooter({ text: `No Discord role found for: ${r.missing.join(', ')}` });
+  if (missing.length) {
+    embed.setFooter({ text: `No Discord role found for: ${missing.join(', ')}` });
   }
 
   // Role mentions are only in the embed fields. allowedMentions lets those mentions through.
-  const pings = [...new Set([...r.addedIds, ...r.removedIds])];
+  const pings = [...new Set([...addedIds, ...removedIds])];
   return interaction.editReply({
     embeds: [embed],
     allowedMentions: { roles: pings },
   });
-}
-
-// ---- Activity log ----
-// Grey = unchecked, green = approved, red = denied.
-const ACTIVITY_COLORS = { unchecked: 0x95a5a6, approved: 0x2ecc71, denied: 0xe74c3c };
-const activityRetries = new Map(); // retry key -> { robloxUser, activity, time, expires }
-const RETRY_TTL_MS = 15 * 60_000;
-
-// Members can log their own linked account. Military Headquarters and Leadership can log for anyone.
-function canLogForOthers(member) {
-  return member.roles.cache.some(r => ['military headquarters', 'leadership'].includes(cleanRoleName(r.name)));
-}
-
-function formatMinutes(total) {
-  const h = Math.floor(total / 60);
-  const m = total % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
-
-function buildActivityEmbed(row) {
-  const status = row.status || 'unchecked';
-  const statusText = status === 'unchecked' ? 'UNCHECKED' : `${status.toUpperCase()} by ${row.reviewedBy}`;
-  return new EmbedBuilder()
-    .setTitle('Activity log')
-    .setColor(ACTIVITY_COLORS[status])
-    .addFields(
-      { name: 'User', value: row.robloxName },
-      { name: 'Activity', value: row.activity },
-      { name: 'Time', value: formatMinutes(row.minutes) },
-      { name: 'Logged by', value: row.loggedBy, inline: true },
-      { name: 'Status', value: statusText, inline: true }
-    )
-    .setFooter({ text: `Log #${row.id}` })
-    .setTimestamp(new Date(row.createdAt || Date.now()));
-}
-
-function buildActivityModal(prefill = {}) {
-  const user = new TextInputBuilder()
-    .setCustomId('username').setLabel('Username').setStyle(TextInputStyle.Short)
-    .setMinLength(3).setMaxLength(20).setRequired(true).setPlaceholder('Example: Builderman');
-  const activity = new TextInputBuilder()
-    .setCustomId('activity').setLabel('Activity (what they did)').setStyle(TextInputStyle.Paragraph)
-    .setMaxLength(300).setRequired(true);
-  const time = new TextInputBuilder()
-    .setCustomId('time').setLabel('Time online (HH:MM)').setStyle(TextInputStyle.Short)
-    .setMinLength(5).setMaxLength(5).setRequired(true).setPlaceholder('HH:MM');
-  if (prefill.robloxUser) user.setValue(prefill.robloxUser);
-  if (prefill.activity) activity.setValue(prefill.activity);
-  if (prefill.time) time.setValue(prefill.time);
-
-  return new ModalBuilder()
-    .setCustomId('activity_modal')
-    .setTitle('Activity log')
-    .addComponents(
-      new ActionRowBuilder().addComponents(user),
-      new ActionRowBuilder().addComponents(activity),
-      new ActionRowBuilder().addComponents(time)
-    );
-}
-
-// Form submit: check the time, check ownership, save, and post a grey log embed.
-async function handleActivitySubmit(interaction) {
-  const robloxUser = interaction.fields.getTextInputValue('username').trim();
-  const activity = interaction.fields.getTextInputValue('activity').trim();
-  const time = interaction.fields.getTextInputValue('time').trim();
-
-  const match = time.match(/^(\d{2}):([0-5]\d)$/);
-  if (!match) {
-    // Discord can't check a field before submit, so reject and offer a button that reopens the form filled in.
-    const key = crypto.randomBytes(6).toString('hex');
-    activityRetries.set(key, { robloxUser, activity, time, expires: Date.now() + RETRY_TTL_MS });
-    const button = new ButtonBuilder()
-      .setCustomId(`activity_retry:${key}`)
-      .setLabel('Fix time and resubmit')
-      .setStyle(ButtonStyle.Primary);
-    return interaction.reply({
-      content: 'Time must be in HH:MM format, for example 01:30. Your other entries are kept.',
-      components: [new ActionRowBuilder().addComponents(button)],
-      flags: 64,
-    });
-  }
-
-  await interaction.deferReply({ flags: 64 });
-  try {
-    const own = await getLink(interaction.user.id);
-    const isOwn = own && own.robloxName.toLowerCase() === robloxUser.toLowerCase();
-    if (!isOwn && !canLogForOthers(interaction.member)) {
-      return interaction.editReply(
-        'You can only log activity for your own linked Roblox account. Military Headquarters and Leadership can log for anyone.'
-      );
-    }
-
-    const minutes = Number(match[1]) * 60 + Number(match[2]);
-    const id = await addActivity({
-      robloxName: robloxUser,
-      activity,
-      minutes,
-      loggedById: interaction.user.id,
-      loggedBy: interaction.user.tag,
-    });
-
-    const channel = await client.channels.fetch(LOG_CHANNEL_ID);
-    const msg = await channel.send({
-      embeds: [buildActivityEmbed({
-        id, robloxName: robloxUser, activity, minutes,
-        loggedBy: interaction.user.tag, status: 'unchecked', createdAt: new Date(),
-      })],
-    });
-    await setActivityMessage(id, msg.id);
-    return interaction.editReply(`Logged #${id} for **${robloxUser}** (${formatMinutes(minutes)} online).`);
-  } catch (err) {
-    console.error('Activity log failed:', err);
-    return interaction.editReply(`Could not save the log: ${err.message}`);
-  }
-}
-
-// "Fix time and resubmit" button: reopen the form with the earlier entries filled in.
-async function handleActivityRetry(interaction) {
-  const key = interaction.customId.slice('activity_retry:'.length);
-  const entry = activityRetries.get(key);
-  activityRetries.delete(key);
-  if (!entry || entry.expires < Date.now()) {
-    return interaction.reply({ content: 'That form expired. Run /activity-log again.', flags: 64 });
-  }
-  return interaction.showModal(buildActivityModal(entry));
-}
-
-// /approve and /deny: admin team only. Updates the record and recolors the log embed.
-async function handleActivityReview(interaction, status) {
-  if (!isAdmin(interaction.member)) {
-    return interaction.reply({ content: 'Only the admin team can approve or deny logs.', flags: 64 });
-  }
-  const id = interaction.options.getInteger('log_id');
-  const row = await getActivity(id);
-  if (!row) {
-    return interaction.reply({ content: `No log #${id}.`, flags: 64 });
-  }
-
-  await interaction.deferReply({ flags: 64 });
-  await setActivityStatus(id, status, interaction.user.tag);
-
-  let embedUpdated = false;
-  if (row.logMessageId) {
-    try {
-      const channel = await client.channels.fetch(LOG_CHANNEL_ID);
-      const msg = await channel.messages.fetch(row.logMessageId);
-      await msg.edit({ embeds: [buildActivityEmbed({ ...row, status, reviewedBy: interaction.user.tag })] });
-      embedUpdated = true;
-    } catch (err) {
-      console.error('Could not update log message:', err.message);
-    }
-  }
-  const note = embedUpdated ? '' : ' The log message could not be found, so only the record changed.';
-  return interaction.editReply(`Marked log #${id} ${status}.${note}`);
 }
 
 // ---- Sticky roles (admins only) ----
@@ -1034,23 +858,9 @@ client.on('messageCreate', async message => {
 // ---- Interactions ----
 
 client.on('interactionCreate', async interaction => {
-  // ---- Form and button interactions for /activity-log ----
-  if (interaction.isModalSubmit() && interaction.customId === 'activity_modal') {
-    return handleActivitySubmit(interaction);
-  }
-  if (interaction.isButton() && interaction.customId.startsWith('activity_retry:')) {
-    return handleActivityRetry(interaction);
-  }
-
   // ---- Slash commands ----
   if (interaction.isChatInputCommand()) {
     const name = interaction.commandName;
-
-    if (name === 'activity-log') {
-      return interaction.showModal(buildActivityModal());
-    }
-    if (name === 'approve') return handleActivityReview(interaction, 'approved');
-    if (name === 'deny') return handleActivityReview(interaction, 'denied');
 
     if (name === 'promo' || name === 'demote') {
       // Only Military Headquarters and Leadership can promote or demote.
@@ -1281,28 +1091,38 @@ async function handleTrainingClaim(req, res) {
   }
 }
 
-// ---- Training conclude: promote each trainee one rank and log the training ----
-// Called by the Roblox game when an instructor concludes a training. Protected by TRAINING_SECRET.
-async function promoteOneRank(userId) {
-  const current = await getRankById(userId, MAIN_GROUP_ID);
-  if (!current || current.rank === 0) {
-    return { ok: false, message: 'not in the Military group' };
-  }
-  const roles = await getGroupRoles(MAIN_GROUP_ID);
-  const next = roles
-    .filter(r => r.rank > 0)
-    .sort((a, b) => a.rank - b.rank)
-    .find(r => r.rank > current.rank);
-  if (!next) {
-    return { ok: false, message: `already at the top rank (${current.roleName})` };
-  }
-  const result = await setRankNumber(userId, next.rank, MAIN_GROUP_ID);
-  return result.ok
-    ? { ok: true, message: `${current.roleName} -> ${next.name}` }
-    : { ok: false, message: result.message };
+// ---- Admin command log from the XM admin server in Roblox ----
+// Roblox sends one JSON object per command. The bot posts an embed to LOG_CHANNEL_ID (the same channel as the other logs).
+// Protected by the XMSECRET header.
+
+function clipText(value, max = 1000) {
+  const text = value === undefined || value === null || value === '' ? '-' : String(value);
+  return text.slice(0, max);
 }
 
-async function handleTrainingConclude(req, res) {
+function buildXmLogEmbed(d) {
+  const ok = d.ok === true;
+  const when = Number.isFinite(d.time) ? new Date(d.time * 1000) : new Date();
+  return new EmbedBuilder()
+    .setTitle(`Admin command: ${clipText(d.command, 100)}`)
+    .setColor(ok ? COLOR_MOD : COLOR_BAD)
+    .addFields(
+      { name: 'Who ran it', value: clipText(`${d.name} (${d.userId})`), inline: true },
+      { name: 'Role', value: clipText(d.role || 'none', 100), inline: true },
+      {
+        name: 'Result',
+        value: clipText(ok ? 'Success' : `Failed: ${d.error || 'unknown error'}`),
+        inline: true,
+      },
+      { name: 'Target', value: clipText(d.target, 200), inline: true },
+      { name: 'Value', value: clipText(d.value, 500), inline: true },
+      { name: 'Server', value: clipText(d.server, 50), inline: true },
+      { name: 'Full command', value: '```\n' + clipText(d.text, 900) + '\n```', inline: false }
+    )
+    .setTimestamp(when);
+}
+
+async function handleXmLog(req, res) {
   const sendJson = (status, body) => {
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(body));
@@ -1310,19 +1130,22 @@ async function handleTrainingConclude(req, res) {
 
   if (req.method !== 'POST') return sendJson(405, { ok: false, message: 'POST only' });
 
-  const expected = process.env.TRAINING_SECRET || '';
-  if (!expected) return sendJson(503, { ok: false, message: 'TRAINING_SECRET is not set on the bot' });
+  const expected = process.env.XMSECRET || '';
+  if (!expected) return sendJson(503, { ok: false, message: 'XMSECRET is not set on the bot' });
 
-  const given = Buffer.from(String(req.headers['x-training-secret'] || ''));
+  const given = Buffer.from(String(req.headers['x-xm-secret'] || ''));
   const want = Buffer.from(expected);
   if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
     return sendJson(401, { ok: false, message: 'Bad secret' });
   }
 
+  // Same log channel the bot uses for everything else
+  const channelId = LOG_CHANNEL_ID;
+
   let raw = '';
   for await (const chunk of req) {
     raw += chunk;
-    if (raw.length > 20000) return sendJson(413, { ok: false, message: 'Body too large' });
+    if (raw.length > 10000) return sendJson(413, { ok: false, message: 'Body too large' });
   }
 
   let data;
@@ -1331,43 +1154,15 @@ async function handleTrainingConclude(req, res) {
   } catch {
     return sendJson(400, { ok: false, message: 'Body must be JSON' });
   }
-  if (!Array.isArray(data.trainees)) {
-    return sendJson(400, { ok: false, message: 'trainees must be a list' });
+
+  try {
+    const channel = await client.channels.fetch(channelId);
+    await channel.send({ embeds: [buildXmLogEmbed(data)] });
+    return sendJson(200, { ok: true });
+  } catch (err) {
+    console.error('XM log post failed:', err);
+    return sendJson(500, { ok: false, message: 'Could not post to the log channel' });
   }
-
-  const clip = (v, n = 100) => String(v ?? '').slice(0, n) || '-';
-  const seen = new Set();
-  const results = [];
-  for (const t of data.trainees.slice(0, 50)) {
-    const name = clip(t && t.name, 40);
-    const userId = Number(t && t.userId);
-    if (!Number.isSafeInteger(userId) || userId <= 0) {
-      results.push({ name, ok: false, message: 'bad user ID' });
-      continue;
-    }
-    if (seen.has(userId)) continue;
-    seen.add(userId);
-    try {
-      const r = await promoteOneRank(userId);
-      results.push({ name, ok: r.ok, message: r.message });
-    } catch (err) {
-      console.error('Training promotion failed:', err);
-      results.push({ name, ok: false, message: 'rank change failed' });
-    }
-  }
-
-  const lines = results.map(r => `${r.name}: ${r.ok ? 'promoted' : 'not promoted'} (${r.message})`);
-  await logEmbed('Training concluded', COLOR_WARN, [
-    ['Training name', clip(data.trainingName)],
-    ['Type', clip(data.trainingType)],
-    ['Training ID', clip(data.trainingId)],
-    ['Instructor', clip(data.instructor)],
-    ['Time started', clip(data.startedAt)],
-    ['Time concluded', clip(data.concludedAt)],
-    ['Trainees', (lines.join('\n') || 'None').slice(0, 1000)],
-  ]);
-
-  return sendJson(200, { ok: true, results });
 }
 
 initDb()
@@ -1377,192 +1172,17 @@ initDb()
     process.exit(1);
   });
 
-// ---- Web panel API ----
-// The GitHub Pages panel calls these routes. Every request must send the panel code
-// in the X-Panel-Code header, checked against PANEL_CODE on the server.
-// The bot token never leaves the server.
-const PANEL_CODE = process.env.PANEL_CODE || '';
-const PANEL_ORIGIN = process.env.PANEL_ORIGIN || '*';
-
-function panelHeaders(extra = {}) {
-  return {
-    'Access-Control-Allow-Origin': PANEL_ORIGIN,
-    'Access-Control-Allow-Headers': 'Content-Type, X-Panel-Code',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    ...extra,
-  };
-}
-
-function sendJson(res, status, body) {
-  res.writeHead(status, panelHeaders({ 'Content-Type': 'application/json' }));
-  res.end(JSON.stringify(body));
-}
-
-function panelCodeOk(req) {
-  if (!PANEL_CODE) return false;
-  const given = Buffer.from(String(req.headers['x-panel-code'] || ''));
-  const want = Buffer.from(PANEL_CODE);
-  return given.length === want.length && crypto.timingSafeEqual(given, want);
-}
-
-function readJsonBody(req, limit = 10_000) {
-  return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', chunk => {
-      data += chunk;
-      if (data.length > limit) {
-        reject(new Error('body too large'));
-        req.destroy();
-      }
-    });
-    req.on('end', () => {
-      try {
-        resolve(data ? JSON.parse(data) : {});
-      } catch {
-        reject(new Error('invalid JSON'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
-// Only text channels and announcement channels in guilds the bot is in.
-async function getPanelChannel(channelId) {
-  const channel = await client.channels.fetch(channelId).catch(() => null);
-  if (!channel || !channel.guildId || !client.guilds.cache.has(channel.guildId)) return null;
-  if (!channel.isTextBased() || channel.isDMBased()) return null;
-  return channel;
-}
-
-async function handleApi(req, res, url) {
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, panelHeaders());
-    return res.end();
-  }
-
-  if (!panelCodeOk(req)) {
-    return sendJson(res, 401, { error: 'Wrong code' });
-  }
-
-  try {
-    // GET /api/check
-    if (req.method === 'GET' && url.pathname === '/api/check') {
-      return sendJson(res, 200, { ok: true });
-    }
-
-    // GET /api/config: the default guild from the GUILD_ID env var, so the panel loads it automatically
-    if (req.method === 'GET' && url.pathname === '/api/config') {
-      return sendJson(res, 200, { guildId: process.env.GUILD_ID || null });
-    }
-
-    // GET /api/guilds/:guildId/channels
-    const guildMatch = url.pathname.match(/^\/api\/guilds\/(\d+)\/channels$/);
-    if (req.method === 'GET' && guildMatch) {
-      const guild = client.guilds.cache.get(guildMatch[1]);
-      if (!guild) return sendJson(res, 404, { error: 'The bot is not in that server' });
-
-      const channels = await guild.channels.fetch();
-      const categories = new Map();
-      const names = new Map();
-      for (const ch of channels.values()) {
-        if (!ch) continue;
-        if (ch.type === ChannelType.GuildCategory) names.set(ch.id, ch.name);
-      }
-      for (const ch of channels.values()) {
-        if (!ch || !ch.isTextBased() || ch.isThread() || ch.isVoiceBased()) continue;
-        const key = ch.parentId || 'none';
-        if (!categories.has(key)) {
-          categories.set(key, { name: names.get(ch.parentId) || 'No category', channels: [] });
-        }
-        categories.get(key).channels.push({ id: ch.id, name: ch.name, position: ch.rawPosition });
-      }
-      const result = [...categories.values()].map(c => ({
-        name: c.name,
-        channels: c.channels.sort((a, b) => a.position - b.position).map(({ id, name }) => ({ id, name })),
-      }));
-      return sendJson(res, 200, { guild: guild.name, categories: result });
-    }
-
-    // POST /api/guilds/:guildId/sync/:discordId: sync one verified member's roles
-    const syncMatch = url.pathname.match(/^\/api\/guilds\/(\d+)\/sync\/(\d+)$/);
-    if (req.method === 'POST' && syncMatch) {
-      const guild = client.guilds.cache.get(syncMatch[1]);
-      if (!guild) return sendJson(res, 404, { error: 'The bot is not in that server' });
-      const linked = await getLink(syncMatch[2]);
-      if (!linked) return sendJson(res, 404, { error: 'That member has not linked with /verify' });
-      const r = await syncMemberById(guild, syncMatch[2]);
-      return sendJson(res, 200, { username: r.username, robloxName: r.robloxName, roleName: r.roleName, rank: r.rank, added: r.added, removed: r.removed, missing: r.missing });
-    }
-
-    // GET /api/channels/:channelId/messages?limit=50
-    const readMatch = url.pathname.match(/^\/api\/channels\/(\d+)\/messages$/);
-    if (readMatch && req.method === 'GET') {
-      const channel = await getPanelChannel(readMatch[1]);
-      if (!channel) return sendJson(res, 404, { error: 'Channel not found' });
-
-      const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 50, 1), 100);
-      const messages = await channel.messages.fetch({ limit });
-      const list = [...messages.values()].reverse().map(m => ({
-        id: m.id,
-        content: m.content,
-        timestamp: m.createdAt.toISOString(),
-        author: {
-          id: m.author.id,
-          name: m.author.username,
-          bot: m.author.bot,
-          avatar: m.author.displayAvatarURL({ size: 64 }),
-        },
-        attachments: [...m.attachments.values()].map(a => ({
-          url: a.url,
-          name: a.name,
-          type: a.contentType || '',
-        })),
-        embeds: m.embeds.map(e => ({
-          url: e.url || null,
-          title: e.title || null,
-          description: e.description || null,
-          image: (e.image && e.image.url) || (e.thumbnail && e.thumbnail.url) || null,
-        })),
-      }));
-      return sendJson(res, 200, { channel: channel.name, messages: list });
-    }
-
-    // POST /api/channels/:channelId/messages  { content }
-    if (readMatch && req.method === 'POST') {
-      const channel = await getPanelChannel(readMatch[1]);
-      if (!channel) return sendJson(res, 404, { error: 'Channel not found' });
-
-      const body = await readJsonBody(req);
-      const content = String(body.content || '').trim();
-      if (!content || content.length > 2000) {
-        return sendJson(res, 400, { error: 'Message must be 1 to 2000 characters' });
-      }
-      const sent = await channel.send({ content });
-      return sendJson(res, 200, { id: sent.id });
-    }
-
-    return sendJson(res, 404, { error: 'Not found' });
-  } catch (err) {
-    console.error('Panel API error:', err);
-    return sendJson(res, 500, { error: err.message });
-  }
-}
-
 client.login(TOKEN);
 
 // Web server: Render health check, plus the Roblox sign-in callback
 const port = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
-    const reqUrl = new URL(req.url, 'http://localhost');
-    if (reqUrl.pathname.startsWith('/api/') || req.method === 'OPTIONS') {
-      return handleApi(req, res, reqUrl);
-    }
     if (req.url.split('?')[0] === '/training/claim') {
       return handleTrainingClaim(req, res);
     }
-    if (req.url.split('?')[0] === '/training/conclude') {
-      return handleTrainingConclude(req, res);
+    if (req.url.split('?')[0] === '/xm/log') {
+      return handleXmLog(req, res);
     }
     // Roblox sends the login back to the root URL with ?code=...&state=...
     const isCallback =
