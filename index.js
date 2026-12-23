@@ -1092,8 +1092,9 @@ async function handleTrainingClaim(req, res) {
 }
 
 // ---- Training events and tryouts, sent by the Roblox game when HQ presses Conclude ----
-// Events: only attendees who enrolled are promoted, up to EVENT_PROMOTE_RANK (setRankNumber never demotes anyone).
-// Tryouts: nobody is promoted. Results are logged only.
+// promotion 'enrolled' (Event): only enrolled attendees are promoted. 'all' (HQ and HR Training): every attendee.
+// promotion 'none' (Tryout): nobody is promoted, results are logged only.
+// Promotions go to EVENT_PROMOTE_RANK; setRankNumber never demotes anyone.
 const EVENT_PROMOTE_RANK = 11;
 
 function listLines(items, emptyText) {
@@ -1134,7 +1135,8 @@ async function handleTrainingConclude(req, res) {
     return sendJson(400, { ok: false, message: 'Body must be JSON' });
   }
 
-  const isEvent = data.trainingType === 'Event';
+  // promotion rule sent by the game: 'enrolled' (events), 'all' (HQ and HR training), 'none' (tryouts)
+  const mode = ['enrolled', 'all', 'none'].includes(data.promotion) ? data.promotion : 'none';
   const attendees = Array.isArray(data.attendees) ? data.attendees.slice(0, 100) : [];
   const promoted = [];
   const notPromoted = [];
@@ -1146,11 +1148,11 @@ async function handleTrainingConclude(req, res) {
     if (!Number.isSafeInteger(userId) || userId <= 0) continue;
     const name = clipText(a.name, 40);
 
-    if (!isEvent) {
-      notPromoted.push({ userId, name, note: a.result ? `tryout: ${clipText(a.result, 10)}` : 'tryout, no result' });
+    if (mode === 'none') {
+      notPromoted.push({ userId, name, note: a.result ? `result: ${clipText(a.result, 10)}` : 'no promotion' });
       continue;
     }
-    if (a.enrolled !== true) {
+    if (mode === 'enrolled' && a.enrolled !== true) {
       notPromoted.push({ userId, name, note: 'attended, not enrolled' });
       continue;
     }
@@ -1162,22 +1164,23 @@ async function handleTrainingConclude(req, res) {
         notPromoted.push({ userId, name, note: result.message });
       }
     } catch (err) {
-      console.error(`Event promotion failed for ${userId}:`, err);
+      console.error(`Promotion failed for ${userId}:`, err);
       failed.push({ userId, name, note: err.message });
     }
   }
 
+  const typeName = clipText(data.trainingType || 'Training', 30);
   const embed = new EmbedBuilder()
-    .setTitle(`${isEvent ? 'Event' : 'Tryout'} concluded: ${clipText(data.trainingName, 100)}`)
-    .setColor(isEvent ? COLOR_GOOD : COLOR_MOD)
+    .setTitle(`${typeName} concluded: ${clipText(data.trainingName, 100)}`)
+    .setColor(mode === 'none' ? COLOR_MOD : COLOR_GOOD)
     .addFields(
       { name: 'Host', value: clipText(data.instructor, 50), inline: true },
-      { name: 'Training ID', value: clipText(data.trainingId, 20), inline: true },
+      { name: 'Reference', value: clipText(data.trainingId, 20), inline: true },
       { name: 'Time', value: clipText(`${data.startedAt || '-'} to ${data.concludedAt || '-'}`, 100), inline: true },
-      isEvent
-        ? { name: `Promoted to rank ${EVENT_PROMOTE_RANK}`, value: listLines(promoted, 'Nobody was promoted'), inline: false }
-        : { name: 'Promotions', value: 'None (tryout)', inline: false },
-      { name: isEvent ? 'Attended, not promoted' : 'Results', value: listLines(notPromoted, 'None'), inline: false }
+      mode === 'none'
+        ? { name: 'Promotions', value: 'None for this session type', inline: false }
+        : { name: `Promoted to rank ${EVENT_PROMOTE_RANK}`, value: listLines(promoted, 'Nobody was promoted'), inline: false },
+      { name: mode === 'none' ? 'Results' : 'Not promoted', value: listLines(notPromoted, 'None'), inline: false }
     )
     .setTimestamp();
   if (failed.length) {
