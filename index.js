@@ -35,6 +35,7 @@ const {
   getUserByName,
   acceptJoinRequest,
   setRankNumber,
+  promoteOneRank,
   MAIN_GROUP_ID,
   MOD_GROUP_ID,
 } = require('./roblox');
@@ -1094,8 +1095,7 @@ async function handleTrainingClaim(req, res) {
 // ---- Training events and tryouts, sent by the Roblox game when HQ presses Conclude ----
 // promotion 'enrolled' (Event): only enrolled attendees are promoted. 'all' (HQ and HR Training): every attendee.
 // promotion 'none' (Tryout): nobody is promoted, results are logged only.
-// Promotions go to EVENT_PROMOTE_RANK; setRankNumber never demotes anyone.
-const EVENT_PROMOTE_RANK = 11;
+// Each promoted attendee moves up exactly one role from their current rank (promoteOneRank in roblox.js).
 
 function listLines(items, emptyText) {
   if (!items.length) return emptyText;
@@ -1157,9 +1157,9 @@ async function handleTrainingConclude(req, res) {
       continue;
     }
     try {
-      const result = await setRankNumber(userId, EVENT_PROMOTE_RANK, MAIN_GROUP_ID);
+      const result = await promoteOneRank(userId, MAIN_GROUP_ID);
       if (result.ok) {
-        promoted.push({ userId, name, note: result.newRole });
+        promoted.push({ userId, name, note: `${result.oldRole} to ${result.newRole}` });
       } else {
         notPromoted.push({ userId, name, note: result.message });
       }
@@ -1179,7 +1179,11 @@ async function handleTrainingConclude(req, res) {
       { name: 'Time', value: clipText(`${data.startedAt || '-'} to ${data.concludedAt || '-'}`, 100), inline: true },
       mode === 'none'
         ? { name: 'Promotions', value: 'None for this session type', inline: false }
-        : { name: `Promoted to rank ${EVENT_PROMOTE_RANK}`, value: listLines(promoted, 'Nobody was promoted'), inline: false },
+        : {
+            name: promoted.length ? 'Promoted one rank' : 'Promotions',
+            value: listLines(promoted, 'Nobody was promoted'),
+            inline: false,
+          },
       { name: mode === 'none' ? 'Results' : 'Not promoted', value: listLines(notPromoted, 'None'), inline: false }
     )
     .setTimestamp();
