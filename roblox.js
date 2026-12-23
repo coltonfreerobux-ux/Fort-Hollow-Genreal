@@ -114,6 +114,29 @@ async function setRankNumber(userId, rankNumber, groupId = GROUP_ID) {
   };
 }
 
+// Moves a group member up to the next role above their current rank (one step up the role list).
+// Returns { ok: false, message } when they are not in the group or already at the top.
+async function promoteOneRank(userId, groupId = GROUP_ID) {
+  const current = await getUserGroupRole(userId, groupId);
+  if (!current) {
+    return { ok: false, message: 'Not in the group.' };
+  }
+
+  const roles = await getGroupRoles(groupId);
+  const next = findAdjacentRole(roles, current.rank, 'up');
+  if (!next) {
+    return { ok: false, message: `Already at the highest rank (${current.name}).` };
+  }
+
+  await setUserRole(userId, next.id, groupId);
+  return {
+    ok: true,
+    message: `Promoted to ${next.name}.`,
+    oldRole: current.name,
+    newRole: next.name,
+  };
+}
+
 async function changeRank(username, direction, groupId = GROUP_ID) {
   const user = await getUserByName(username);
 
@@ -182,4 +205,5 @@ module.exports = {
   getRankById,
   getGroupRoles,
   setRankNumber,
+  promoteOneRank,
 };
